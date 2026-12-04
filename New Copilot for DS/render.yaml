@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: copilot-for-ds
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: AUTH_REQUIRED
+        value: "1"
+      - key: ALLOWED_HOSTS
+        value: "*"
+      - key: MAX_UPLOAD_MB
+        value: "5"
+      - key: RATE_LIMIT_PER_MIN
+        value: "6"
+      - key: RATE_LIMIT_PER_DAY
+        value: "60"
+      - key: LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: LLM_MODEL
+        value: openai/gpt-oss-120b
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: LLM_API_KEY
+        sync: false

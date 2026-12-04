@@ -1,0 +1,200 @@
+"""Single local SQLite store. A published output points to one immutable import."""
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from . import edits, turso
+from .data import profile
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL_USER_ID = "local"
+
+
+def is_turso() -> bool:
+    return bool(os.getenv("TURSO_DATABASE_URL", "").strip())
+
+
+def uid():
+    return uuid4().hex
+
+
+@contextmanager
+def connect():
+    if is_turso():
+        db = turso.TursoConnection(
+            os.environ["TURSO_DATABASE_URL"],
+            os.getenv("TURSO_AUTH_TOKEN", ""),
+        )
+        db.execute("pragma foreign_keys=on")
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+        return
+
+    directory = Path(os.getenv("COPILOT_STORAGE", ROOT / "storage"))
+    directory.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(directory / "workspace.sqlite3", timeout=8)
+    db.row_factory = sqlite3.Row
+    db.execute("pragma foreign_keys=on")
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+def init():
+    with connect() as db:
+        remote = is_turso()
+        if not remote:
+            db.execute("pragma journal_mode=wal")
+        ddl = [
+            """CREATE TABLE IF NOT EXISTS users(
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL,
+                created TEXT DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE IF NOT EXISTS sessions(
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT 'local',
+                created TEXT DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE IF NOT EXISTS datasets(
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
+                revision TEXT NOT NULL UNIQUE, name TEXT NOT NULL, original BLOB NOT NULL,
+                columns_json TEXT NOT NULL, rows_json TEXT NOT NULL, profile_json TEXT NOT NULL,
+                row_count INTEGER NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP
+            )""",
+            "CREATE INDEX IF NOT EXISTS dataset_session ON datasets(session_id)",
+            """CREATE TABLE IF NOT EXISTS messages(
+                id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
+                role TEXT NOT NULL, body TEXT NOT NULL, revision_id TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP
+            )""",
+            "CREATE INDEX IF NOT EXISTS message_session ON messages(session_id,id)",
+            """CREATE TABLE IF NOT EXISTS revisions(
+                id TEXT PRIMARY KEY, artifact_id TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id),
+                data_revision TEXT REFERENCES datasets(revision), title TEXT NOT NULL, code TEXT NOT NULL,
+                explanation TEXT NOT NULL, base TEXT, version INTEGER, state TEXT NOT NULL,
+                created TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(artifact_id,version)
+            )""",
+            "CREATE INDEX IF NOT EXISTS revision_session ON revisions(session_id,state)",
+        ]
+        for stmt in ddl:
+            db.execute(stmt)
+        if not remote and getattr(db, "in_transaction", False):
+            db.commit()
+        db.execute("begin immediate")
+        if "user_id" not in {r["name"] for r in db.execute("pragma table_info(sessions)")}:
+            db.execute("ALTER TABLE sessions ADD COLUMN user_id TEXT NOT NULL DEFAULT 'local'")
+        db.execute("CREATE INDEX IF NOT EXISTS session_user ON sessions(user_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS data_versions(
+            id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES datasets(id), number INTEGER NOT NULL,
+            title TEXT NOT NULL, patch TEXT, checkpoint TEXT, profile_json TEXT NOT NULL, row_count INTEGER NOT NULL,
+            created TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(dataset_id,number))""")
+        db.execute("""INSERT OR IGNORE INTO data_versions(id,dataset_id,number,title,profile_json,row_count)
+            SELECT revision,id,1,'Original upload',profile_json,row_count FROM datasets""")
+        if "bound_version" not in {r["name"] for r in db.execute("pragma table_info(revisions)")}:
+            db.execute("ALTER TABLE revisions ADD COLUMN bound_version TEXT REFERENCES data_versions(id)")
+        if "refs_json" not in {r["name"] for r in db.execute("pragma table_info(messages)")}:
+            db.execute("ALTER TABLE messages ADD COLUMN refs_json TEXT")
+        if "refs_json" not in {r["name"] for r in db.execute("pragma table_info(revisions)")}:
+            db.execute("ALTER TABLE revisions ADD COLUMN refs_json TEXT")
+        db.execute("""CREATE TABLE IF NOT EXISTS proposals(
+            id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES datasets(id), base TEXT NOT NULL REFERENCES data_versions(id),
+            title TEXT NOT NULL, patch TEXT, affected INTEGER NOT NULL, state TEXT NOT NULL,
+            saved_version TEXT REFERENCES data_versions(id), created TEXT DEFAULT CURRENT_TIMESTAMP)""")
+        db.execute("CREATE INDEX IF NOT EXISTS proposal_dataset ON proposals(dataset_id)")
+        # A stopped browser can leave an uncommitted preview.
+        db.execute("delete from revisions where state in ('pending','retry') and created < datetime('now','-1 day')")
+
+
+def add_data(db, sid, name, raw, columns, rows, stats):
+    did, revision = uid(), uid()
+    db.execute("insert into datasets(id,session_id,revision,name,original,columns_json,rows_json,profile_json,row_count) values(?,?,?,?,?,?,?,?,?)",
+               (did, sid, revision, name, raw, json.dumps(columns), json.dumps(rows, allow_nan=False), json.dumps(stats), len(rows)))
+    db.execute("""insert into data_versions(id,dataset_id,number,title,profile_json,row_count)
+               values(?,?,1,'Original upload',?,?)""", (revision,did,json.dumps(stats),len(rows)))
+    return did, revision
+
+
+def message(db, sid, role, body, revision=None, refs=None):
+    refs_val = json.dumps(refs) if refs else None
+    db.execute("insert into messages(session_id,role,body,revision_id,refs_json) values(?,?,?,?,?)",
+               (sid, role, body, revision, refs_val))
+
+
+
+def version(db, sid, did, vid=None):
+    sql = """select v.*,d.name,d.revision as original_revision from data_versions v
+             join datasets d on d.id=v.dataset_id where d.session_id=? and d.id=?"""
+    if vid:
+        return db.execute(sql+" and v.id=?", (sid,did,vid)).fetchone()
+    return db.execute(sql+" order by v.number desc limit 1", (sid,did)).fetchone()
+
+
+def snapshot(db, ver):
+    did, number = ver["dataset_id"], ver["number"]
+    checkpoint = db.execute("""select number,checkpoint from data_versions where dataset_id=?
+        and number<=? and checkpoint is not null order by number desc limit 1""", (did,number)).fetchone()
+    if checkpoint:
+        cached = json.loads(checkpoint["checkpoint"])
+        sheet = edits.Sheet(cached["columns"],cached["rows"])
+        start = checkpoint["number"]
+    else:
+        original = db.execute("select columns_json,rows_json from datasets where id=?", (did,)).fetchone()
+        sheet = edits.Sheet(json.loads(original["columns_json"]),
+                            {str(i):row for i,row in enumerate(json.loads(original["rows_json"]),1)})
+        start = 1
+    for row in db.execute("select patch from data_versions where dataset_id=? and number>? and number<=? order by number", (did,start,number)):
+        edits.replay(sheet,json.loads(row["patch"]))
+    return sheet
+
+
+def dataset(db, sid, did, vid=None):
+    ver = version(db,sid,did,vid)
+    if ver is None:
+        return None
+    sheet = snapshot(db,ver)
+    return {"id":did,"name":ver["name"],"revision":ver["id"],"version":ver["number"],
+            "columns_json":json.dumps(sheet.columns),"rows_json":json.dumps(list(sheet.rows.values())),
+            "profile_json":ver["profile_json"],"row_count":ver["row_count"]}
+
+
+def save_version(db, proposal, current, sheet, patch):
+    vid, number = uid(), current["number"]+1
+    values = list(sheet.rows.values())
+    checkpoint = json.dumps({"columns":sheet.columns,"rows":sheet.rows}) if number % 25 == 0 else None
+    db.execute("""insert into data_versions(id,dataset_id,number,title,patch,checkpoint,profile_json,row_count)
+               values(?,?,?,?,?,?,?,?)""",(vid,current["dataset_id"],number,proposal["title"],patch,checkpoint,
+                                            json.dumps(profile(sheet.columns,values)),len(values)))
+    return vid
+
+
+def revision(db, sid, rid):
+    return db.execute("select * from revisions where id=? and session_id=?", (rid, sid)).fetchone()
+
+
+def create_revision(db, sid, data_revision, result, base=None, published=False, refs=None):
+    rid = uid()
+    root = db.execute("""select d.revision from datasets d join data_versions v on v.dataset_id=d.id
+                        where v.id=? and d.session_id=?""",(data_revision,sid)).fetchone() if data_revision else None
+    if data_revision and root is None:
+        raise ValueError("The linked dataset revision does not exist.")
+    refs_val = json.dumps(refs) if refs else None
+    db.execute("""insert into revisions(id,artifact_id,session_id,data_revision,bound_version,title,code,explanation,base,version,state,refs_json)
+                  values(?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (rid, base["artifact_id"] if base else uid(), sid, root[0] if root else None, data_revision, result.title,
+                json.dumps(result.model_dump(include={"html", "css", "javascript", "report", "styling", "design_brief", "execution", "analysis"}, exclude_none=True)),
+                result.markdown, base["id"] if base else None, 1 if published else None, "ready" if published else "pending", refs_val))
+    return rid

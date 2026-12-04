@@ -1,0 +1,20 @@
+body{padding:17px 20px 24px;background:var(--paper);font-variant-numeric:tabular-nums}
+.report-head,.panel header,.period,.segment{display:flex;align-items:center}
+.report-head,.panel header{justify-content:space-between;gap:12px}
+.source-label{color:var(--muted);font:500 10px var(--sans);margin-bottom:4px}
+h1{font:650 21px/1.18 var(--sans);letter-spacing:-.04em;margin:0 0 4px}
+h2{font:600 13px/1.35 var(--sans);letter-spacing:-.015em;margin:0}
+p{margin:0;color:var(--muted);font-size:12px;line-height:1.5}
+.region-label{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:7px}
+.region-label select{border:1px solid var(--line);border-radius:5px;background:#f8f8fa;color:var(--ink);padding:4px 7px;font-size:11px}
+.period{gap:7px;color:var(--muted);font:11px var(--sans);margin:12px 0}.rule{height:10px;width:1px;background:var(--line)}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--line);border-radius:7px;overflow:hidden;margin-bottom:14px}
+.metrics article{padding:11px 13px;border-left:1px solid var(--line);display:grid;gap:4px}.metrics article:first-child{border:0}
+.metrics label{font-size:11px;color:var(--muted)}.metrics strong{font:600 clamp(20px,3vw,28px)/1.1 var(--sans);letter-spacing:-.04em}.metrics span{font-size:10.5px;color:var(--muted)}
+.panel{border:1px solid var(--line);border-radius:7px;padding:14px}.panel header p{margin:2px 0 0;font-size:11px}
+.segment{gap:1px;background:#ececf0;border-radius:5px;padding:2px}
+.segment button{color:#56565b;border:0;background:transparent;border-radius:4px;font-size:10.5px;padding:4px 7px;cursor:pointer}.segment button[aria-pressed=true]{background:white;color:#242428;box-shadow:0 1px 3px #0002}
+.graph{margin-top:8px}.graph svg{display:block;width:100%;height:clamp(125px,23vw,205px);overflow:visible}.graph text{font:10.5px var(--sans);fill:#696970}
+.breakdowns{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}.bars{display:grid;gap:10px;margin-top:12px}
+.bar-label{display:flex;justify-content:space-between;font-size:11px;margin:0 0 4px}.bar-label b{font-weight:500}.track{height:5px;background:#f0f0f3;border-radius:3px}.fill{height:100%;border-radius:3px}
+@media(max-width:480px){body{padding:12px}.report-head{align-items:flex-start;flex-wrap:wrap}.breakdowns{grid-template-columns:1fr}.metrics article{padding:8px 6px}.metrics strong{font-size:18px}.metrics span{font-size:9px}.panel{padding:9px}}

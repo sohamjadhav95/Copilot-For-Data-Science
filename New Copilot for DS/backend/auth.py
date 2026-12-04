@@ -1,0 +1,229 @@
+"""Multi-user cookie authentication, password hashing, and per-user rate limiting."""
+from __future__ import annotations
+
+import base64
+from collections import deque
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+
+from fastapi import HTTPException, Request, Response
+
+from . import storage
+
+COOKIE_NAME = "copilot_session"
+SESSION_TTL_SECONDS = 14 * 24 * 3600
+_FALLBACK_SECRET = secrets.token_bytes(32)
+_WARNED_SECRET = False
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+LOCAL_USER = {"id": storage.LOCAL_USER_ID, "email": "local@localhost", "name": "Local"}
+
+
+def auth_required() -> bool:
+    return os.getenv("AUTH_REQUIRED", "0").strip().lower() in ("1", "true", "yes")
+
+
+def cookie_secure(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if forwarded == "https":
+        return True
+    return os.getenv("COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def cookie_samesite() -> str:
+    val = os.getenv("COOKIE_SAMESITE", "lax").strip().lower()
+    return val if val in ("lax", "strict", "none") else "lax"
+
+
+def session_secret() -> bytes:
+    global _WARNED_SECRET
+    raw = os.getenv("SESSION_SECRET", "").strip()
+    if raw:
+        return raw.encode("utf-8")
+    if auth_required() and not _WARNED_SECRET:
+        _WARNED_SECRET = True
+        print("Warning: SESSION_SECRET is unset; using an ephemeral process secret.", file=sys.stderr)
+    return _FALLBACK_SECRET
+
+
+def _b64u_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64u_decode(text: str) -> bytes | None:
+    try:
+        pad = "=" * (-len(text) % 4)
+        return base64.urlsafe_b64decode(text + pad)
+    except Exception:
+        return None
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    n, r, p = 16384, 8, 1
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+    return f"scrypt${n}${r}${p}${_b64u_encode(salt)}${_b64u_encode(dk)}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, n_s, r_s, p_s, salt_s, dk_s = stored.split("$")
+        if algo != "scrypt":
+            return False
+        salt = _b64u_decode(salt_s)
+        expected = _b64u_decode(dk_s)
+        if not salt or not expected:
+            return False
+        derived = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=int(n_s),
+            r=int(r_s),
+            p=int(p_s),
+            dklen=len(expected),
+        )
+        return hmac.compare_digest(derived, expected)
+    except Exception:
+        return False
+
+
+def sign_token(user_id: str) -> str:
+    payload = json.dumps({"uid": user_id, "exp": int(time.time()) + SESSION_TTL_SECONDS}, separators=(",", ":")).encode("utf-8")
+    body = _b64u_encode(payload)
+    sig = hmac.new(session_secret(), body.encode("ascii"), hashlib.sha256).digest()
+    return f"{body}.{_b64u_encode(sig)}"
+
+
+def verify_token(token: str) -> str | None:
+    if not token or "." not in token:
+        return None
+    body, sig_s = token.split(".", 1)
+    provided_sig = _b64u_decode(sig_s)
+    if not provided_sig:
+        return None
+    expected_sig = hmac.new(session_secret(), body.encode("ascii"), hashlib.sha256).digest()
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        return None
+    raw = _b64u_decode(body)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if int(data.get("exp", 0)) <= time.time():
+            return None
+        uid = data.get("uid")
+        return uid if isinstance(uid, str) and uid else None
+    except Exception:
+        return None
+
+
+def normalize_email(email: str) -> str:
+    cleaned = (email or "").strip().lower()
+    if not cleaned or len(cleaned) > 254 or not _EMAIL_RE.fullmatch(cleaned):
+        raise HTTPException(422, "Enter a valid email address.")
+    return cleaned
+
+
+def validate_password(password: str) -> None:
+    if not isinstance(password, str) or len(password) < 8 or len(password) > 128:
+        raise HTTPException(422, "Password must be between 8 and 128 characters.")
+
+
+def set_session_cookie(response: Response, request: Request, user_id: str) -> None:
+    samesite = cookie_samesite()
+    secure = True if samesite == "none" else cookie_secure(request)
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=sign_token(user_id),
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=secure,
+        samesite=samesite,
+        path="/",
+    )
+
+
+def clear_session_cookie(response: Response, request: Request) -> None:
+    samesite = cookie_samesite()
+    secure = True if samesite == "none" else cookie_secure(request)
+    response.delete_cookie(
+        key=COOKIE_NAME,
+        httponly=True,
+        secure=secure,
+        samesite=samesite,
+        path="/",
+    )
+
+
+def optional_user(request: Request) -> dict | None:
+    if not auth_required():
+        return dict(LOCAL_USER)
+    token = request.cookies.get(COOKIE_NAME)
+    uid = verify_token(token) if token else None
+    if not uid:
+        return None
+    with storage.connect() as db:
+        row = db.execute("SELECT id, email, name FROM users WHERE id=?", (uid,)).fetchone()
+    return dict(row) if row else None
+
+
+def current_user(request: Request) -> dict:
+    user = optional_user(request)
+    if not user:
+        raise HTTPException(401, "Sign in to access your workspace.")
+    return user
+
+
+class RateLimiter:
+    """In-memory per-user sliding window limiter for LLM endpoints."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def _limits(self) -> tuple[int, int]:
+        default_min = "6" if auth_required() else "0"
+        default_day = "60" if auth_required() else "0"
+        try:
+            per_min = int(os.getenv("RATE_LIMIT_PER_MIN", default_min))
+        except ValueError:
+            per_min = int(default_min)
+        try:
+            per_day = int(os.getenv("RATE_LIMIT_PER_DAY", default_day))
+        except ValueError:
+            per_day = int(default_day)
+        return max(0, per_min), max(0, per_day)
+
+    def check(self, user_id: str) -> None:
+        per_min, per_day = self._limits()
+        if per_min == 0 and per_day == 0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            q = self._hits.setdefault(user_id, deque())
+            day_cutoff = now - 86400.0
+            while q and q[0] < day_cutoff:
+                q.popleft()
+            if per_min > 0:
+                min_cutoff = now - 60.0
+                recent = sum(1 for ts in q if ts >= min_cutoff)
+                if recent >= per_min:
+                    raise HTTPException(429, "Rate limit reached. Please wait a minute before sending another message.")
+            if per_day > 0 and len(q) >= per_day:
+                raise HTTPException(429, "Daily message limit reached. Please try again tomorrow.")
+            q.append(now)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+limiter = RateLimiter()

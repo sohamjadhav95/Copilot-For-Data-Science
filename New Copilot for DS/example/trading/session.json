@@ -1,0 +1,106 @@
+{
+  "artifacts": [
+    {
+      "id": "v1",
+      "label": "v1 · Trading Overview",
+      "title": "Trading Performance Overview",
+      "subtitle": "Net P&L by symbol · Zero-centered diverging bars",
+      "datasetVersion": "v1",
+      "mode": "overview"
+    },
+    {
+      "id": "v2",
+      "label": "v2 · Symbol Share Donut",
+      "title": "Trade Distribution by Symbol",
+      "subtitle": "Compact donut + ranked share table (Prompt: \"pie by symbol\")",
+      "datasetVersion": "v1",
+      "mode": "donut"
+    },
+    {
+      "id": "v3",
+      "label": "v3 · Close Reason Bars",
+      "title": "Exit Performance by Close Reason",
+      "subtitle": "Total vs Avg P&L across tp, user, sl with Buy/Sell filter",
+      "datasetVersion": "v1",
+      "mode": "reason"
+    },
+    {
+      "id": "v4",
+      "label": "v4 · Overview + Buy/Sell",
+      "title": "Trading Performance & Direction Split",
+      "subtitle": "Added Buy vs Sell breakdown + worst symbol highlight",
+      "datasetVersion": "v1",
+      "mode": "overview_plus"
+    },
+    {
+      "id": "v5",
+      "label": "v5 · Updated to Dataset v2",
+      "title": "Trading Performance (Excl. SL < -₹100)",
+      "subtitle": "Live vs v1 baseline deltas after removing 9 tail SL trades",
+      "datasetVersion": "v2",
+      "mode": "overview_plus"
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "body": "Build a dashboard.",
+      "artifact": null
+    },
+    {
+      "role": "assistant",
+      "body": "Parsed `01_01_2007-03_07_2025.csv` (95 trades). Net P&L is **+₹297.38** with a 29.5% win rate. Here is the overview dashboard:",
+      "artifact": "v1"
+    },
+    {
+      "role": "user",
+      "body": "pie by symbol",
+      "artifact": null
+    },
+    {
+      "role": "assistant",
+      "body": "Generated a compact donut view paired with a ranked symbol share table. **XAUUSDm** makes up 52.6% of total volume (50 trades).",
+      "artifact": "v2"
+    },
+    {
+      "role": "user",
+      "body": "Show a bar chart comparing total profit_inr and average profit_inr by close_reason, with a filter for type.",
+      "artifact": null
+    },
+    {
+      "role": "assistant",
+      "body": "Created a dual-axis diverging bar chart across `tp`, `user`, and `sl` exits with live Buy/Sell filter pills.",
+      "artifact": "v3"
+    },
+    {
+      "role": "user",
+      "body": "Add a buy vs sell breakdown to this dashboard and highlight the worst performing symbol.",
+      "artifact": null
+    },
+    {
+      "role": "assistant",
+      "body": "Updated the overview with a Buy vs. Sell direction bar (Buy: **+₹265.11** vs. Sell: **+₹32.27**) and flagged **USDJPYm** (-₹365.65) as the worst performer.",
+      "artifact": "v4"
+    },
+    {
+      "role": "user",
+      "body": "What is the total profit_inr, median profit_inr, and trade count grouped by symbol?",
+      "artifact": null
+    },
+    {
+      "role": "assistant",
+      "body": "Deterministic calculation on `Dataset v1` (95 trades):\n            \n\n|Symbol|Trades|Median|Total P&L|\n|---|---|---|---|\n|ETHUSDm|2|₹196.75|+₹393.49|\n|US30m|13|-₹21.04|+₹283.85|\n|XAUUSDm|50|-₹33.25|+₹276.08|\n|GBPUSDm|2|₹34.38|+₹68.77|\n|USOILm|1|-₹34.69|-₹34.69|\n|EURUSDm|1|-₹61.83|-₹61.83|\n|US500m|3|-₹34.64|-₹95.09|\n|BTCUSDm|3|-₹129.98|-₹167.55|\n|USDJPYm|20|-₹27.09|-₹365.65|",
+      "artifact": null
+    },
+    {
+      "role": "user",
+      "body": "Remove all rows where close_reason equals sl and profit_inr is less than -100.",
+      "artifact": null
+    },
+    {
+      "role": "assistant",
+      "body": "Applied the reviewed deletion of **9 tail-risk SL trades** (-₹1,170.68) as `Dataset v2` (preserving `v1`) and refreshed the dashboard with live `vs v1` deltas.",
+      "artifact": "v5"
+    }
+  ]
+}

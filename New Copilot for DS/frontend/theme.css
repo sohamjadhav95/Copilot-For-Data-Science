@@ -1,0 +1,12 @@
+:root {
+  --ink:#0f172a; --sec:#475569; --muted:#64748b;
+  --paper:#ffffff; --subtle:#f7f8fa; --well:#e6e8ec; --track:#eef2f6;
+  --hover:rgba(15,23,42,0.035);
+  --line:rgba(15,23,42,0.08); --line-strong:rgba(15,23,42,0.14);
+  --accent:#2563eb; --green:#0f766e; --mint:rgba(15,118,110,0.09); --gold:#d97706;
+  --pos:#0f766e; --pos-bg:rgba(15,118,110,0.09);
+  --neg:#be123c; --neg-bg:rgba(190,18,60,0.085);
+  --c1:#1e293b; --c2:#2563eb; --c3:#0f766e; --c4:#d97706; --c5:#94a3b8;
+  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,sans-serif;
+  --serif:var(--sans); --mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}

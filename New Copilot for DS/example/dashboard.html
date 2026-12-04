@@ -1,0 +1,19 @@
+<header class="report-head">
+  <div><div class="source-label"><span class="square"></span> Sample report</div><h1>Retail performance</h1><p>Sales, orders and category mix across four regions.</p></div>
+  <label class="region-label">Region<select id="region"><option>All regions</option></select></label>
+</header>
+<div class="period"><span class="calendar">▦</span> Jan – Dec 2025 <span class="rule"></span> USD</div>
+<section class="metrics" aria-label="Performance metrics">
+  <article><label>Total revenue</label><strong id="revenue"></strong><span>Gross sales</span></article>
+  <article><label>Orders</label><strong id="orders"></strong><span>Completed orders</span></article>
+  <article><label>Avg. order value</label><strong id="average"></strong><span>Revenue per order</span></article>
+</section>
+<section class="panel trend">
+  <header><div><h2>Revenue trend</h2><p id="trend-period">Monthly gross sales</p></div>
+    <div class="segment"><button id="month" aria-pressed="true">Month</button><button id="quarter" aria-pressed="false">Quarter</button></div></header>
+  <div class="graph" id="chart"></div>
+</section>
+<div class="breakdowns">
+  <section class="panel"><header><h2>Category mix</h2></header><div id="categories" class="bars"></div></section>
+  <section class="panel"><header><h2>Regional sales</h2></header><div id="regions" class="bars"></div></section>
+</div>

@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Copilot for DS · Workspace</title>
+  <link rel="icon" href="/mark.svg"><link rel="stylesheet" href="/theme.css"><link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/studio.css"><script type="module" src="/app.js"></script></head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="brand" id="workspaces" aria-label="Workspaces and import" title="Workspaces and import">
+          <span class="brand-mark"><i data-icon="layers" class="ref-style-0"></i></span>
+          <span>Copilot for DS</span>
+        </button>
+        <span class="sep">/</span>
+        <span class="session-name" id="workspace-name">Workspace</span>
+      </div>
+
+      <div class="topbar-center">
+        <div class="seg" role="tablist">
+          <button type="button" class="ws-tab" data-tab="output" id="output-tab" role="tab">Output</button>
+          <button type="button" class="ws-tab" data-tab="dataset" id="dataset-tab" role="tab">
+            <span>Dataset</span>
+            <span id="updated-dot" class="dot" hidden=""></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span id="account-email" class="account-pill" hidden></span>
+        <button id="sign-out" class="btn btn-subtle" hidden>Sign out</button>
+        <button id="theme" class="btn icon-only" title="Toggle Light / Obsidian Dark" aria-label="Toggle Theme">
+          <i data-icon="moon" class="ref-style-1"></i>
+        </button>
+        <button id="focus" class="btn btn-subtle" title="Toggle Focus Mode (⌘\)" aria-pressed="false">
+          <i data-icon="right-panel" class="ref-style-2"></i>
+          <span id="railLabel">Focus</span>
+          <span class="kbd">⌘\</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="studio">
+      <!-- LEFT PRIMARY CANVAS -->
+      <main class="canvas-stage">
+        <div class="subbar">
+          <div class="sub-left">
+            <div class="select-wrap">
+              <select id="revision-picker" class="inline-select" aria-label="Select Version"></select>
+              <span class="select-chevron"><i data-icon="down" class="ref-style-3"></i></span>
+            </div>
+            <span id="lineage" class="pill"></span>
+          <span id="sheet-size" hidden></span></div>
+          <div class="sub-right">
+            <div id="output-modes" class="seg">
+              <button type="button" class="out-btn" data-ov="preview" id="show-preview">Preview</button>
+              <button type="button" class="out-btn" data-ov="code" id="show-code">Code</button>
+            </div>
+            <div id="dataset-modes">
+              <input id="search" type="text" placeholder="Filter rows...">
+              <div class="seg">
+                <button type="button" class="ds-btn" data-dv="normal" id="show-sheet">Sheet</button>
+                <button type="button" class="ds-btn" data-dv="compare" id="show-compare">Compare</button>
+              </div>
+              <button id="export-data" class="btn btn-subtle ref-style-4">
+                <i data-icon="download" class="ref-style-5"></i>
+                <span>Export</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- OUTPUT PANEL (Sandboxed iframe) -->
+        <section id="output-view" class="ws-panel active">
+          <div id="stage" class="iframe-wrap">
+            </div>
+          <pre id="source-view" class="code-view" hidden=""></pre>
+        </section>
+
+        <!-- DATASET PANEL -->
+        <section id="dataset-view" class="ws-panel" hidden="">
+          <div id="compare-strip" class="compare-banner" hidden="">
+            <div class="ref-style-6">Compare with <select id="compare-base" aria-label="Comparison baseline"></select><span id="diff-count"></span></div>
+            <button id="done-compare" class="btn ref-style-7">Done</button>
+          </div>
+          <form class="fx-bar" id="value-bar">
+            <span id="cell-ref" class="cell-ref">A1</span>
+            <input id="cell-value" class="fx-input" type="text" placeholder="Click any cell in Sheet mode to inspect or edit (Enter to commit)..." aria-label="Selected cell value">
+          <button id="review-cell" type="submit" class="link-button" hidden>Review edit</button></form>
+          <div class="sheet-scroll grid" id="grid">
+            </div>
+        <footer class="view-foot sheet-foot"><span id="range"></span><button id="restore" class="link-button" hidden>Restore this version</button><button id="prev" aria-label="Previous page">‹</button><button id="next" aria-label="Next page">›</button></footer>
+</section>
+
+        <!-- FLOATING SPOTLIGHT ASK BAR (Focus Mode) -->
+        <div id="focus-dock" class="floating-ask" hidden="">
+          <span class="pill ref-style-8" id="float-context"></span>
+          <input id="float-prompt" class="floating-input" type="text" placeholder="Ask a follow-up question or switch artifact...">
+          <button id="float-send" class="btn btn-primary ref-style-9"><i data-icon="arrow-up" class="ref-style-10"></i></button>
+          <button id="open-inspector" class="btn icon-only" title="Open Chat &amp; History"><i data-icon="panel" class="ref-style-11"></i></button>
+        </div>
+      </main>
+
+      <!-- RIGHT COLLAPSIBLE RAIL (Chat | History) -->
+      <aside id="chat-pane" class="utility-rail">
+        <div class="rail-header">
+          <div class="seg ref-style-12">
+            <button type="button" class="rail-tab active ref-style-13" data-rtab="chat" id="chat-tab">Chat</button>
+            <button type="button" class="rail-tab ref-style-14" data-rtab="history" id="history-tab">History</button>
+          </div>
+        </div>
+
+        <div id="rail-chat" class="rail-panel active">
+          <div id="messages" class="chat-messages"></div>
+          <div class="composer-wrap composer-zone">
+            <form class="composer-box" id="composer">
+              <textarea id="prompt" class="composer-ta" rows="2" placeholder="Ask about your data, refine a chart, or compare versions…" aria-label="Message the analyst" maxlength="6000"></textarea>
+              <div class="ref-style-15">
+                <div class="composer-meta">
+                  <span id="context-name" class="ref-style-16">No dataset</span>
+                  <select id="ref-session" class="ref-select" aria-label="Reference prior workspace" title="Reference another workspace for comparison" hidden>
+                    <option value="">@ Reference</option>
+                  </select>
+                </div>
+                <button id="send" class="btn btn-primary ref-style-17" type="submit">Send</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div id="rail-history" class="rail-panel" hidden="">
+          <div id="history" class="history-scroll"></div>
+        <footer id="output-foot" class="history-actions"></footer><button id="update-output" class="btn btn-subtle" hidden></button></div>
+      </aside>
+    </div>
+  </div>
+
+  <div id="notice" class="toast" hidden="" role="status"></div>
+
+  <aside id="rail" hidden><header>Workspaces<button id="close-rail" class="icon-button" aria-label="Close workspaces"><i data-icon="panel"></i></button></header><div class="rail-tools"><button class="btn btn-subtle" id="new-workspace" title="New workspace" aria-label="New workspace">New workspace<i data-icon="plus"></i></button>
+    <button id="import" class="button"><i data-icon="upload"></i> Import data</button>
+    <button class="ai-status" id="connection" title="AI connection"><i></i><span id="provider-status">Connection</span></button>
+    <select id="dataset-select" aria-label="Active dataset"></select></div><input type="file" id="file" accept=".csv,.xlsx,.xls,.json" hidden>
+<nav id="session-list" aria-label="Saved workspaces"></nav></aside>
+<dialog id="dialog"><header><h2 id="dialog-title"></h2><button class="icon-button" id="close" aria-label="Close dialog">×</button></header><div id="dialog-content"></div></dialog>
+<section id="auth-gate" class="auth-gate" hidden aria-label="Workspace authentication">
+  <div class="auth-card">
+    <div class="auth-head">
+      <span class="brand-mark"><i data-icon="layers" class="ref-style-0"></i></span>
+      <div>
+        <h1>Copilot for DS</h1>
+        <p>Sign in to access your private datasets, versions, and dashboards.</p>
+      </div>
+    </div>
+    <div class="seg auth-tabs" role="tablist">
+      <button type="button" id="auth-tab-login" class="active" data-mode="login" role="tab" aria-selected="true">Sign in</button>
+      <button type="button" id="auth-tab-register" data-mode="register" role="tab" aria-selected="false">Create account</button>
+    </div>
+    <form id="auth-form" class="auth-form">
+      <label class="auth-field" id="auth-name-wrap" hidden>
+        <span>Name</span>
+        <input id="auth-name" type="text" maxlength="80" autocomplete="name" placeholder="Your name">
+      </label>
+      <label class="auth-field">
+        <span>Email</span>
+        <input id="auth-email" type="email" required maxlength="254" autocomplete="email" placeholder="you@example.com">
+      </label>
+      <label class="auth-field">
+        <span>Password</span>
+        <input id="auth-password" type="password" required minlength="8" maxlength="128" autocomplete="current-password" placeholder="At least 8 characters">
+      </label>
+      <p id="auth-error" class="auth-error" role="alert" hidden></p>
+      <button id="auth-submit" type="submit" class="btn btn-primary auth-submit">Sign in</button>
+    </form>
+  </div>
+</section>
+</body>
+</html>

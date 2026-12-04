@@ -1,0 +1,258 @@
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fastapi.testclient import TestClient
+
+from backend import agent, auth, memory, storage, turso
+from backend.main import app
+
+
+class TursoAdapterTests(unittest.TestCase):
+    def test_normalize_url(self):
+        self.assertEqual(turso.normalize_url("libsql://db-org.turso.io/"), "https://db-org.turso.io")
+        self.assertEqual(turso.normalize_url("wss://db-org.turso.io/v2/pipeline"), "https://db-org.turso.io")
+        self.assertEqual(turso.normalize_url("https://db-org.turso.io"), "https://db-org.turso.io")
+
+    def test_encode_decode_row_baton_and_errors(self):
+        mock_client = MagicMock()
+        captured = []
+
+        def fake_post(url, headers=None, json=None):
+            captured.append((url, headers, json))
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            idx = len(captured)
+            if idx == 1:
+                resp.json.return_value = {
+                    "baton": "baton-1",
+                    "base_url": "https://edge-1.turso.io/",
+                    "results": [
+                        {
+                            "type": "ok",
+                            "response": {
+                                "type": "execute",
+                                "result": {
+                                    "cols": [
+                                        {"name": "id", "decltype": "INTEGER"},
+                                        {"name": "label", "decltype": "TEXT"},
+                                        {"name": "score", "decltype": "REAL"},
+                                        {"name": "raw", "decltype": "BLOB"},
+                                        {"name": "empty", "decltype": None},
+                                    ],
+                                    "rows": [
+                                        [
+                                            {"type": "integer", "value": "42"},
+                                            {"type": "text", "value": "alpha"},
+                                            {"type": "float", "value": 3.5},
+                                            {"type": "blob", "base64": "YmluMQ"},
+                                            {"type": "null"},
+                                        ]
+                                    ],
+                                    "affected_row_count": 1,
+                                    "last_insert_rowid": "42",
+                                },
+                            },
+                        }
+                    ],
+                }
+            elif idx == 2:
+                resp.json.return_value = {
+                    "baton": "baton-1",
+                    "results": [{"type": "error", "error": {"message": "UNIQUE constraint failed: users.email"}}],
+                }
+            else:
+                resp.json.return_value = {"baton": None, "results": [{"type": "ok"}]}
+            return resp
+
+        mock_client.post.side_effect = fake_post
+        with patch("backend.turso.httpx.Client", return_value=mock_client):
+            conn = turso.TursoConnection("libsql://my-db.turso.io", auth_token="tok-123")
+            cur = conn.execute(
+                "SELECT id, label, score, raw, empty FROM items WHERE ok=? AND n=? AND f=? AND b=? AND x IS ?",
+                (True, 7, 1.25, b"hi", None),
+            )
+            args = captured[0][2]["requests"][0]["stmt"]["args"]
+            self.assertEqual(
+                args,
+                [
+                    {"type": "integer", "value": "1"},
+                    {"type": "integer", "value": "7"},
+                    {"type": "float", "value": 1.25},
+                    {"type": "blob", "base64": "aGk="},
+                    {"type": "null"},
+                ],
+            )
+            self.assertEqual(captured[0][1]["Authorization"], "Bearer tok-123")
+            row = cur.fetchone()
+            self.assertEqual(row[0], 42)
+            self.assertEqual(row["label"], "alpha")
+            self.assertEqual(row["score"], 3.5)
+            self.assertEqual(row["raw"], b"bin1")
+            self.assertIsNone(row["empty"])
+            self.assertEqual(dict(row), {"id": 42, "label": "alpha", "score": 3.5, "raw": b"bin1", "empty": None})
+
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO users(email) VALUES (?)", ("a@b.com",))
+            # Baton and dynamic base_url propagated to second call
+            self.assertEqual(captured[1][0], "https://edge-1.turso.io/v2/pipeline")
+            self.assertEqual(captured[1][2]["baton"], "baton-1")
+
+            conn.close()
+            self.assertEqual(captured[2][2]["requests"], [{"type": "close"}])
+            mock_client.close.assert_called_once()
+
+
+class MultiUserTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        auth.limiter.reset()
+        self.addCleanup(auth.limiter.reset)
+        self.env = patch.dict(
+            os.environ,
+            {
+                "COPILOT_STORAGE": self.tmp.name,
+                "AUTH_REQUIRED": "1",
+                "SESSION_SECRET": "test-secret-key-for-multiuser-suite",
+                "RATE_LIMIT_PER_MIN": "6",
+                "RATE_LIMIT_PER_DAY": "60",
+                "LLM_API_KEY": "",
+            },
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _client(self) -> TestClient:
+        c = TestClient(app)
+        c.__enter__()
+        self.addCleanup(c.__exit__, None, None, None)
+        c.headers.update({"X-Workspace-Request": "1"})
+        return c
+
+    def test_auth_lifecycle_and_health(self):
+        c = self._client()
+        health = c.get("/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json(), {"status": "ok", "storage": "sqlite"})
+
+        self.assertEqual(c.get("/api/sessions").status_code, 401)
+        me = c.get("/api/auth/me").json()
+        self.assertTrue(me["auth_required"])
+        self.assertIsNone(me["user"])
+
+        reg = c.post("/api/auth/register", json={"email": "Alice@Example.com", "password": "password123", "name": "Alice"})
+        self.assertEqual(reg.status_code, 201)
+        self.assertEqual(reg.json()["user"]["email"], "alice@example.com")
+        self.assertIn(auth.COOKIE_NAME, reg.cookies)
+
+        sessions = c.get("/api/sessions")
+        self.assertEqual(sessions.status_code, 200)
+        names = {s["name"] for s in sessions.json()}
+        self.assertIn("Retail exploration", names)
+        self.assertTrue(any("Trading Log Analysis" in n for n in names))
+
+        dup = c.post("/api/auth/register", json={"email": "alice@example.com", "password": "password123"})
+        self.assertEqual(dup.status_code, 409)
+
+        self.assertEqual(c.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(c.get("/api/sessions").status_code, 401)
+
+        bad_login = c.post("/api/auth/login", json={"email": "alice@example.com", "password": "wrongpass"})
+        self.assertEqual(bad_login.status_code, 401)
+
+        good_login = c.post("/api/auth/login", json={"email": "alice@example.com", "password": "password123"})
+        self.assertEqual(good_login.status_code, 200)
+        self.assertEqual(c.get("/api/sessions").status_code, 200)
+
+    def test_strict_tenant_isolation_and_memory_recall(self):
+        alice = self._client()
+        bob = self._client()
+        ua = alice.post("/api/auth/register", json={"email": "alice@test.io", "password": "password123", "name": "Alice"}).json()["user"]
+        ub = bob.post("/api/auth/register", json={"email": "bob@test.io", "password": "password123", "name": "Bob"}).json()["user"]
+
+        alice_sid = alice.post("/api/sessions", json={"name": "Alice Secret Q4"}).json()["id"]
+        bob_sid = bob.post("/api/sessions", json={"name": "Bob Notes"}).json()["id"]
+
+        did = alice.post(
+            f"/api/sessions/{alice_sid}/datasets",
+            params={"name": "secret.csv"},
+            content=b"City,Revenue\nParis,1200\nBerlin,900\n",
+        ).json()["id"]
+        alice_ws = alice.get(f"/api/sessions/{alice_sid}").json()
+        base_rev = alice_ws["datasets"][0]["revision"]
+
+        pid = alice.post(
+            f"/api/sessions/{alice_sid}/datasets/{did}/proposals",
+            json={"base": base_rev, "plan": {"title": "Raise Paris", "operations": [{"action": "set", "row": 1, "column": "Revenue", "value": 1500}]}},
+        ).json()["proposal"]
+
+        fake_artifact = agent.Artifact(
+            type="artifact",
+            intent="create",
+            title="Alice Chart",
+            markdown="Summary",
+            html="<div>Alice</div>",
+            css="",
+            javascript="",
+        )
+        with patch("backend.agent.respond", new=AsyncMock(return_value=fake_artifact)):
+            preview = alice.post(
+                f"/api/sessions/{alice_sid}/chat",
+                json={"prompt": "Make chart", "dataset_id": did, "dataset_revision": base_rev},
+            ).json()
+        rid = preview["revision"]
+        self.assertEqual(alice.post(f"/api/sessions/{alice_sid}/frames/{rid}/ready").status_code, 200)
+
+        # Bob cannot access ANY of Alice's resources
+        self.assertEqual(bob.get(f"/api/sessions/{alice_sid}").status_code, 404)
+        self.assertEqual(bob.get(f"/api/sessions/{alice_sid}/datasets/{did}/rows").status_code, 404)
+        self.assertEqual(bob.get(f"/api/sessions/{alice_sid}/datasets/{did}/export", params={"revision": base_rev}).status_code, 404)
+        self.assertEqual(bob.post(f"/api/sessions/{alice_sid}/chat", json={"prompt": "hi"}).status_code, 404)
+        self.assertEqual(bob.get(f"/api/sessions/{alice_sid}/frames/{rid}").status_code, 404)
+        self.assertEqual(bob.get(f"/api/sessions/{alice_sid}/outputs/{rid}/code").status_code, 404)
+        self.assertEqual(bob.get(f"/api/sessions/{alice_sid}/proposals/{pid}").status_code, 404)
+        self.assertEqual(bob.post(f"/api/sessions/{alice_sid}/proposals/{pid}/apply").status_code, 404)
+        self.assertEqual(bob.post(f"/api/sessions/{alice_sid}/proposals/{pid}/discard").status_code, 404)
+
+        # Bob cannot reference Alice's workspace explicitly or implicitly via memory.recall
+        ref_attempt = bob.post(
+            f"/api/sessions/{bob_sid}/chat",
+            json={"prompt": "Compare with @Alice Secret Q4", "reference_session_id": alice_sid},
+        )
+        self.assertEqual(ref_attempt.status_code, 404)
+
+        with storage.connect() as db:
+            recalled_for_bob = memory.recall(db, bob_sid, "Compare with Alice Secret Q4 or other workspaces", user_id=ub["id"])
+            self.assertFalse(any(c["session_id"] == alice_sid for c in recalled_for_bob))
+            recalled_for_alice = memory.recall(db, alice_sid, "Check Retail exploration", user_id=ua["id"])
+            self.assertTrue(any(c["workspace_name"] == "Retail exploration" for c in recalled_for_alice))
+            # Ensure Bob only sees his own sessions in listing
+            self.assertNotIn(alice_sid, {s["id"] for s in bob.get("/api/sessions").json()})
+
+    def test_per_user_rate_limit_and_proxy_origin(self):
+        with patch.dict(os.environ, {"RATE_LIMIT_PER_MIN": "2", "PUBLIC_ORIGIN": "https://app.example.hf.space"}):
+            alice = self._client()
+            bob = self._client()
+            alice.post("/api/auth/register", json={"email": "r1@test.io", "password": "password123"})
+            bob.post("/api/auth/register", json={"email": "r2@test.io", "password": "password123"})
+            asid = alice.post("/api/sessions", json={"name": "A1"}).json()["id"]
+            bsid = bob.post("/api/sessions", json={"name": "B1"}).json()["id"]
+
+            reply = agent.Reply(type="markdown", markdown="ok")
+            with patch("backend.agent.respond", new=AsyncMock(return_value=reply)):
+                # Also verify HTTPS reverse-proxy Origin passes
+                proxy_headers = {"X-Forwarded-Proto": "https", "Origin": "https://app.example.hf.space"}
+                self.assertEqual(alice.post(f"/api/sessions/{asid}/chat", json={"prompt": "one"}, headers=proxy_headers).status_code, 200)
+                self.assertEqual(alice.post(f"/api/sessions/{asid}/chat", json={"prompt": "two"}).status_code, 200)
+                limited = alice.post(f"/api/sessions/{asid}/chat", json={"prompt": "three"})
+                self.assertEqual(limited.status_code, 429)
+                # Bob has his own independent quota
+                self.assertEqual(bob.post(f"/api/sessions/{bsid}/chat", json={"prompt": "one"}).status_code, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

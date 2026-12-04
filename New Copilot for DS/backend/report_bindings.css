@@ -1,0 +1,15 @@
+/* Optional binding primitives and Obsidian Dark token ladder. */
+html[data-theme="dark"] {
+  color-scheme:dark;
+  --paper:#141518; --subtle:#191b1f; --well:#22252a; --track:#232730;
+  --hover:rgba(255,255,255,0.04);
+  --ink:#f1f5f9; --sec:#94a3b8; --muted:#64748b;
+  --line:rgba(255,255,255,0.08); --line-strong:rgba(255,255,255,0.14);
+  --accent:#3b82f6; --green:#2dd4bf; --mint:rgba(45,212,191,0.13); --gold:#fbbf24;
+  --pos:#2dd4bf; --pos-bg:rgba(45,212,191,0.13);
+  --neg:#fb7185; --neg-bg:rgba(251,113,133,0.13);
+  --c1:#e2e8f0; --c2:#3b82f6; --c3:#2dd4bf; --c4:#fbbf24; --c5:#64748b;
+}
+[data-bar] {display:block;position:relative;min-height:.6em;background:var(--track,#eef2f6)}
+[data-bar]::after {content:"";position:absolute;inset-block:0;left:var(--bar-start);width:var(--bar-size);background:var(--bar-color,var(--accent))}
+#ds-bar-tip {position:fixed;pointer-events:none;z-index:10;opacity:0;background:var(--ink);color:var(--paper);padding:4px 8px;border-radius:4px;font:12px var(--sans)}
