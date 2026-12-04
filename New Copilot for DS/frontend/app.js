@@ -5,7 +5,7 @@ import {icon,mountIcons} from "./icons.js";
 import {reviewProposal} from "./review.js";
 
 let ws, dataset, activeOutput="", activeTab="output", busy=false, provider, pending=null;
-let liveFrame=null, outputKey="", navToken=0;
+let liveFrame=null, outputKey="", navToken=0, noticeTimer=null;
 let sourceMode=false, requestedRefresh=null, allSessions=[], authInfo={auth_required:false,user:null,is_admin:true};
 const sheet=new Sheet(notice,manualEdit,restoreVersion,updateContext);
 mountIcons();
@@ -50,13 +50,19 @@ async function restoreVersion(target){
       await refresh(dataset.id);await openReview(r.proposal);notice()}
   catch(e){notice(e.message)}finally{setBusy(false)}
 }
-function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message }
+function notice(message="", autoHideMs=0) {
+  clearTimeout(noticeTimer);
+  $("notice").textContent=message;
+  $("notice").hidden=!message;
+  if(message && autoHideMs>0) noticeTimer=setTimeout(()=>notice(), autoHideMs);
+}
 function route(suffix="") {return "/sessions/"+ws.id+suffix}
 function activeRevision() {return ws?.revisions.find(r=>r.id===activeOutput)}
 function setBusy(value) {
   busy=value;
   for(const id of ["new-workspace","workspaces","import","revision-picker","dataset-select","ref-session"]) $(id).disabled=value;
   $("send").disabled=value || !$("prompt").value.trim();
+  if($("float-send"))$("float-send").disabled=value;
   if($("redesign-output"))$("redesign-output").disabled=value;
   $("prompt").setAttribute("aria-busy",String(value));
 }
@@ -122,7 +128,7 @@ $("connection").onclick=async()=>{
         const payload={base_url:iUrl.value.trim(),model:iModel.value.trim()};
         if(iKey.value.trim())payload.api_key=iKey.value.trim();
         await post("/admin/llm",payload);
-        await syncStatus();$("dialog").close();notice("AI provider settings saved.");
+        await syncStatus();$("dialog").close();notice("AI provider settings saved.",3500);
       }catch(e){errEl.textContent=e.message;errEl.hidden=false}
       finally{save.disabled=false;reset.disabled=false}
     };
@@ -130,7 +136,7 @@ $("connection").onclick=async()=>{
       errEl.hidden=true;save.disabled=true;reset.disabled=true;
       try{
         await post("/admin/llm/reset",{});
-        await syncStatus();$("dialog").close();notice("Reverted AI settings to environment defaults.");
+        await syncStatus();$("dialog").close();notice("Reverted AI settings to environment defaults.",3500);
       }catch(e){errEl.textContent=e.message;errEl.hidden=false}
       finally{save.disabled=false;reset.disabled=false}
     };
@@ -153,6 +159,13 @@ $("new-workspace").onclick=()=>{
 function toggleRail(open){
   $("rail").hidden=!open;$("workspaces").setAttribute("aria-expanded",String(open));
 }
+document.addEventListener("click",e=>{
+  if($("rail").hidden || $("dialog").open)return;
+  if(!$("rail").contains(e.target) && !$("workspaces").contains(e.target))toggleRail(false);
+});
+document.addEventListener("keydown",e=>{
+  if(e.key==="Escape" && !$("rail").hidden && !$("dialog").open)toggleRail(false);
+});
 function syncRefOptions(){
   const sel=$("ref-session");
   if(!sel)return;
@@ -176,7 +189,7 @@ function renameWorkspaceDialog(item){
       $("dialog").close();
       if(ws?.id===item.id){ws.name=nextName;$("workspace-name").textContent=nextName}
       await listSessions();
-      notice("Renamed workspace.");
+      notice("Renamed workspace.",3500);
     }catch(error){notice(error.message)}finally{submit.disabled=false}
   };
   showDialog("Rename workspace",form);input.focus();input.select();
@@ -199,7 +212,7 @@ function deleteWorkspaceDialog(item){
       allSessions=sessions;
       if(ws?.id===item.id)await navigate(sessions[0].id);
       else await listSessions();
-      notice("Deleted workspace.");
+      notice("Deleted workspace.",3500);
     }catch(error){notice(error.message)}finally{del.disabled=false}
   };
   actions.append(cancel,del);box.append(actions);
@@ -450,7 +463,7 @@ function renderChat() {
           const diff=el("button",undefined,"diff-pill-btn");
           const removed=ws.id==="trading-reference" && rev.version===5?" (9 rows removed)":"";
           diff.append(icon("compare"),el("span","Dataset updated → v"+rev.data_number+removed+" · View full-sheet diff"));
-          diff.onclick=()=>{setDataset(rev.dataset_id);chooseTab("dataset");sheet.setVersion(rev.data_revision);sheet.setMode(true);renderPicker()};
+          diff.onclick=()=>{if(dataset?.id!==rev.dataset_id)setDataset(rev.dataset_id);chooseTab("dataset");sheet.openCompare(rev.data_revision);renderPicker()};
           card.append(diff);
         }
         if(rev || !ws.revisions.length)card.append(link);
@@ -474,6 +487,8 @@ let showHistory=false, focused=false;
 function sideView(history) {
   showHistory=history;
   if(history && ws)renderHistory();
+  $("chat-tab").classList.toggle("active",!history);
+  $("history-tab").classList.toggle("active",history);
   $("chat-tab").setAttribute("aria-pressed",String(!history));
   $("history-tab").setAttribute("aria-pressed",String(history));
   $("rail-chat").hidden=history;$("rail-history").hidden=!history;
@@ -490,7 +505,7 @@ $("focus").onclick=toggleFocus;
 $("open-inspector").onclick=()=>{toggleFocus();sideView(false)};
 $("float-send").onclick=()=>{$("prompt").value=$("float-prompt").value;$("composer").requestSubmit();$("float-prompt").value=$("prompt").value};
 $("float-prompt").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing){e.preventDefault();$("float-send").click()}};
-document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.code==="Backslash"){e.preventDefault();toggleFocus()}});
+document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.code==="Backslash"&&!adminOpen){e.preventDefault();toggleFocus()}});
 $("chat-tab").onclick=()=>sideView(false);$("history-tab").onclick=()=>sideView(true);
 function renderHistory() {
   const root=$("history");root.replaceChildren();
@@ -505,9 +520,9 @@ function renderHistory() {
   for(const r of [...ws.revisions].reverse())entry(artifacts,r.title,"v"+r.version,"Pinned to Dataset v"+(r.data_number||"—"),[["Open",()=>selectOutput(r.id)]],r.id===activeOutput);
   const checkpoints=section("Dataset Checkpoints");
   for(const d of ws.datasets)for(const v of d.history){
-    const open=()=>{setDataset(d.id);chooseTab("dataset");sheet.setVersion(v.id);renderPicker()};
+    const open=()=>{if(dataset?.id!==d.id)setDataset(d.id);chooseTab("dataset");sheet.setVersion(v.id);renderPicker()};
     const actions=[["Inspect",open]];
-    if(v.number>1)actions.push(["Compare vs v1",()=>{open();sheet.setMode(true);$("compare-base").value=d.history.at(-1).id;sheet.load();renderPicker()}]);
+    if(v.number>1)actions.push(["Compare vs v1",()=>{if(dataset?.id!==d.id)setDataset(d.id);chooseTab("dataset");sheet.openCompare(v.id,d.history.at(-1).id);renderPicker()}]);
     entry(checkpoints,"v"+v.number+" · "+v.title,v.row_count+" rows",d.name,actions,v.id===sheet.version);
   }
 }
@@ -523,6 +538,7 @@ function setDataset(id,force=false) {
   if(changed) sheet.open(ws.id,next);
   if(dataset) localStorage.setItem("ds-dataset-"+ws.id,dataset.id);
   const select=$("dataset-select");select.replaceChildren();
+  select.hidden=ws.datasets.length===0;
   for(const d of ws.datasets) select.add(new Option(d.name,d.id,false,d.id===dataset?.id));
   if(dataset)updateContext();else{$("context-name").textContent="No dataset";$("float-context").textContent="No dataset"}
   $("dataset-tab").disabled=!dataset;
@@ -575,7 +591,7 @@ $("composer").onsubmit=async event=>{
   const refSid=$("ref-session")?.value || null;
   requestedRefresh=null;
   setBusy(true);notice("Analyst is working…");$("prompt").value="";
-  const user=el("article",undefined,"message user");user.append(el("div","You","message-top"),el("div",prompt,"bubble"));
+  const user=el("article",prompt,"msg-user");
   $("messages").append(user);$("messages").scrollTop=$("messages").scrollHeight;
   try {
     const payload={prompt,dataset_id:selected,dataset_revision:activeTab==="dataset"?sheet.version:dataset?.revision,revision_id:rev?.id,refresh_output:refreshOutput};
@@ -635,6 +651,9 @@ function toggleAdminView(forceOpen){
   }
   const studio=document.querySelector(".studio");
   if(studio)studio.hidden=adminOpen;
+  const center=document.querySelector(".topbar-center");
+  if(center)center.hidden=adminOpen;
+  if($("focus"))$("focus").hidden=adminOpen;
   $("admin-view").hidden=!adminOpen;
   $("admin-toggle").textContent=adminOpen?"Back to Studio":"Admin";
   if(adminOpen)openAdmin($("admin-view"),{onConfigChanged:syncStatus});
@@ -650,6 +669,7 @@ function clearWorkspaceView(){
   $("workspace-name").textContent="Workspace";
   $("context-name").textContent="No dataset";
   $("float-context").textContent="No dataset";
+  $("dataset-select").hidden=true;
   toggleRail(false);
   toggleAdminView(false);
   showAccount(null);

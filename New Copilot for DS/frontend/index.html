@@ -83,7 +83,7 @@
         <!-- DATASET PANEL -->
         <section id="dataset-view" class="ws-panel" hidden="">
           <div id="compare-strip" class="compare-banner" hidden="">
-            <div class="ref-style-6">Compare with <select id="compare-base" aria-label="Comparison baseline"></select><span id="diff-count"></span></div>
+            <div class="ref-style-6">Compare with <select id="compare-base" aria-label="Comparison baseline"></select><span id="diff-count"></span><label class="compare-filter"><input id="compare-only" type="checkbox"> Changes only</label></div>
             <button id="done-compare" class="btn ref-style-7">Done</button>
           </div>
           <form class="fx-bar" id="value-bar">
@@ -108,7 +108,7 @@
       <aside id="chat-pane" class="utility-rail">
         <div class="rail-header">
           <div class="seg ref-style-12">
-            <button type="button" class="rail-tab active ref-style-13" data-rtab="chat" id="chat-tab">Chat</button>
+            <button type="button" class="rail-tab ref-style-13" data-rtab="chat" id="chat-tab">Chat</button>
             <button type="button" class="rail-tab ref-style-14" data-rtab="history" id="history-tab">History</button>
           </div>
         </div>
@@ -144,7 +144,7 @@
   <aside id="rail" hidden><header>Workspaces<button id="close-rail" class="icon-button" aria-label="Close workspaces"><i data-icon="panel"></i></button></header><div class="rail-tools"><button class="btn btn-subtle" id="new-workspace" title="New workspace" aria-label="New workspace">New workspace<i data-icon="plus"></i></button>
     <button id="import" class="button"><i data-icon="upload"></i> Import data</button>
     <button class="ai-status" id="connection" title="AI connection"><i></i><span id="provider-status">Connection</span></button>
-    <select id="dataset-select" aria-label="Active dataset"></select></div><input type="file" id="file" accept=".csv,.xlsx,.xls,.json" hidden>
+    <select id="dataset-select" aria-label="Active dataset" hidden></select></div><input type="file" id="file" accept=".csv,.xlsx,.xls,.json" hidden>
 <nav id="session-list" aria-label="Saved workspaces"></nav></aside>
 <dialog id="dialog"><header><h2 id="dialog-title"></h2><button class="icon-button" id="close" aria-label="Close dialog">×</button></header><div id="dialog-content"></div></dialog>
 <section id="auth-gate" class="auth-gate" hidden aria-label="Workspace authentication">

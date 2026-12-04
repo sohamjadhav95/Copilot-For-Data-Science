@@ -235,7 +235,19 @@ def differences(before, after, offset=0, limit=40, include_unchanged=False):
     # Compare relative order only among surviving rows. Deletions must not mark all later rows as moved.
     old_rank = {k:i for i,k in enumerate(k for k in before.rows if k in after.rows)}
     new_rank = {k:i for i,k in enumerate(k for k in after.rows if k in before.rows)}
-    ordered = list(after.rows) + [k for k in before.rows if k not in after.rows]
+    # Interleave removed rows at their original relative position instead of dumping them at the end.
+    removed_after: dict[str | None, list[str]] = {}
+    last_surviving: str | None = None
+    for key in before.rows:
+        if key in after.rows:
+            last_surviving = key
+        else:
+            removed_after.setdefault(last_surviving, []).append(key)
+    ordered: list[str] = list(removed_after.get(None, ()))
+    for key in after.rows:
+        ordered.append(key)
+        if key in removed_after:
+            ordered.extend(removed_after[key])
     count = total = 0
     rows = []
     for key in ordered:

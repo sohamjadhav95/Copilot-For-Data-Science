@@ -75,12 +75,12 @@ def preview_restore(sid:str, did:str, body:Restore, user:dict=Depends(auth.curre
 
 
 @router.get("/datasets/{did}/compare")
-def compare(sid:str, did:str, before:str, after:str, offset:int=Query(0,ge=0), limit:int=Query(60,ge=1,le=200), user:dict=Depends(auth.current_user)):
+def compare(sid:str, did:str, before:str, after:str, offset:int=Query(0,ge=0), limit:int=Query(60,ge=1,le=200), changes_only:bool=False, user:dict=Depends(auth.current_user)):
     with storage.connect() as db:
         _check_owner(db, sid, user["id"])
         left = storage.snapshot(db,require_version(db,sid,did,before))
         right = storage.snapshot(db,require_version(db,sid,did,after))
-    return edits.differences(left,right,offset,limit,True)
+    return edits.differences(left,right,offset,limit,not changes_only)
 
 
 @router.get("/proposals/{pid}")

@@ -26,6 +26,7 @@ export class Sheet {
     $("prev").onclick=()=>{this.offset=Math.max(0,this.offset-this.size);this.load()};
     $("next").onclick=()=>{this.offset+=this.size;this.load()};
     $("compare-base").onchange=()=>{this.offset=0;this.load()};
+    $("compare-only").onchange=()=>{this.offset=0;this.load()};
     $("show-sheet").onclick=()=>this.setMode(false);
     $("show-compare").onclick=()=>this.setMode(true);
     $("restore").onclick=()=>this.onRestore(this.version);
@@ -44,24 +45,38 @@ export class Sheet {
   }
   open(session,dataset) {
     this.session=session;this.dataset=dataset;this.compare=false;this.token++;
+    if($("compare-only"))$("compare-only").checked=false;
     clearTimeout(this.timer);this.clearCell();$("grid").replaceChildren();$("sheet-size").textContent="";
     if(!dataset)return;
     this.setVersion(dataset.revision);
   }
-  setVersion(id) {
+  openCompare(versionId, baseId=null) {
+    this.setVersion(versionId, {load:true, compare:true, baseId});
+  }
+  setVersion(id, {load=true, compare=null, baseId=null}={}) {
     this.version=id;
+    const current=this.dataset.history.find(v=>v.id===id);
     const choices=this.dataset.history.filter(v=>v.id!==id);
     $("compare-base").replaceChildren(...choices.map(v=>new Option("v"+v.number+" · "+v.title,v.id)));
+    if(baseId && choices.some(v=>v.id===baseId)) $("compare-base").value=baseId;
+    else {
+      const prior=current ? choices.filter(v=>v.number<current.number).sort((a,b)=>b.number-a.number)[0] : null;
+      if(prior || choices[0]) $("compare-base").value=(prior || choices[0]).id;
+    }
     $("restore").hidden=id===this.dataset.revision;
     $("show-compare").disabled=!choices.length;
+    $("show-compare").title=choices.length?"Compare dataset versions":"Edit the dataset to create a second version to compare";
     $("search").value="";this.sort=null;this.desc=false;
-    this.setMode(this.compare && choices.length>0);this.onContext();
+    const nextCompare=compare!==null?(compare && choices.length>0):(this.compare && choices.length>0);
+    this.setMode(nextCompare, load);this.onContext();
   }
-  setMode(compare) {
+  setMode(compare, load=true) {
     this.compare=compare;this.offset=0;this.clearCell();
+    if(!compare && $("compare-only"))$("compare-only").checked=false;
     $("show-sheet").setAttribute("aria-pressed",String(!compare));$("show-compare").setAttribute("aria-pressed",String(compare));
     $("compare-strip").hidden=!compare;$("value-bar").hidden=compare;$("search").disabled=compare;
-    this.load();this.onContext();
+    if(load)this.load();
+    this.onContext();
   }
   async load() {
     if(!this.dataset)return;
@@ -73,10 +88,13 @@ export class Sheet {
       let page;
       if(this.compare){
         query.set("before",$("compare-base").value);query.set("after",this.version);
+        query.set("changes_only",String(Boolean($("compare-only")?.checked)));
         page=await request(base+"/compare?"+query);if(token!==this.token)return;
         const old=this.dataset.history.find(v=>v.id===$("compare-base").value);
         const selected=this.dataset.history.find(v=>v.id===this.version);
-        $("diff-count").textContent="Comparing v"+selected.number+" ("+selected.row_count+" rows) vs v"+old.number+" ("+old.row_count+" rows) · "+page.affected+" affected "+(page.affected===1?"row":"rows");
+        if(!old || !selected)return;
+        $("diff-count").textContent="Comparing v"+selected.number+" ("+selected.row_count+" rows) vs v"+old.number+" ("+old.row_count+" rows) · "+
+          (page.affected ? page.affected+" affected "+(page.affected===1?"row":"rows") : "No differences");
         $("grid").replaceChildren(diffTable(page));
       }else{
         query.set("revision",this.version);query.set("search",$("search").value);query.set("descending",this.desc);
@@ -85,7 +103,7 @@ export class Sheet {
         $("sheet-size").textContent=page.row_count.toLocaleString()+(page.row_count===1?" row":" rows")+" · "+page.columns.length+(page.columns.length===1?" column":" columns");
         $("grid").replaceChildren(this.table(page));
       }
-      if(!page.rows.length)$("grid").append(el("p","No matching rows.","dialog-help"));
+      if(!page.rows.length)$("grid").append(el("p",this.compare?"No differences between these versions.":"No matching rows.","dialog-help"));
       $("range").textContent=page.total?(this.offset+1)+"–"+(this.offset+page.rows.length)+" of "+page.total.toLocaleString()+" rows":"0 rows";
       $("prev").disabled=this.offset===0;$("next").disabled=this.offset+page.rows.length>=page.total;
     }catch(error){if(token===this.token)this.onError(error.message)}

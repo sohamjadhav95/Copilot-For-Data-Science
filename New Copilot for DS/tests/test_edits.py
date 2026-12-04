@@ -57,7 +57,9 @@ class Editing(unittest.TestCase):
         original_rows=self.values(self.original)
         self.assertEqual(original_rows[1][0],"Display")
         diff=self.client.get(self.ds+"/compare",params={"before":self.original,"after":result["revision"]}).json()
-        self.assertEqual({r["status"] for r in diff["rows"]},{"removed","added","changed"})
+        self.assertEqual([r["status"] for r in diff["rows"]],["changed","removed","changed","added"])
+        only=self.client.get(self.ds+"/compare",params={"before":self.original,"after":result["revision"],"changes_only":True}).json()
+        self.assertEqual(len(only["rows"]),4)
         undo=self.client.post(self.ds+"/restore",json={"base":result["revision"],"target":self.original}).json()["proposal"]
         self.apply(undo).raise_for_status()
         self.assertEqual(self.values(),original_rows)
@@ -92,6 +94,8 @@ class Editing(unittest.TestCase):
         vid=self.apply(pid).json()["revision"]
         diff=self.client.get(self.ds+"/compare",params={"before":self.original,"after":vid}).json()
         self.assertEqual([r["status"] for r in diff["rows"]],["moved","moved","unchanged"])
+        only=self.client.get(self.ds+"/compare",params={"before":self.original,"after":vid,"changes_only":True}).json()
+        self.assertEqual([r["status"] for r in only["rows"]],["moved","moved"])
         ops=[{"action":"keep","where":{"column":"Revenue","op":"gte","value":100}},
              {"action":"set","row":2,"column":"Revenue","value":None},
              {"action":"set","where":{"column":"Revenue","op":"missing"},"column":"Revenue","value":90}]
