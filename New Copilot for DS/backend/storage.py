@@ -89,6 +89,11 @@ def init():
                 created TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(artifact_id,version)
             )""",
             "CREATE INDEX IF NOT EXISTS revision_session ON revisions(session_id,state)",
+            """CREATE TABLE IF NOT EXISTS app_settings(
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated TEXT DEFAULT CURRENT_TIMESTAMP
+            )""",
         ]
         for stmt in ddl:
             db.execute(stmt)
@@ -198,3 +203,35 @@ def create_revision(db, sid, data_revision, result, base=None, published=False, 
                 json.dumps(result.model_dump(include={"html", "css", "javascript", "report", "styling", "design_brief", "execution", "analysis"}, exclude_none=True)),
                 result.markdown, base["id"] if base else None, 1 if published else None, "ready" if published else "pending", refs_val))
     return rid
+
+
+def _db_ready() -> bool:
+    if is_turso():
+        return True
+    directory = Path(os.getenv("COPILOT_STORAGE", ROOT / "storage"))
+    return (directory / "workspace.sqlite3").exists()
+
+
+def get_settings(keys: tuple[str, ...] = ("llm_base_url", "llm_model", "llm_api_key")) -> dict[str, str]:
+    if not _db_ready():
+        return {}
+    try:
+        with connect() as db:
+            rows = db.execute("select key, value from app_settings").fetchall()
+        return {r["key"]: r["value"] for r in rows if r["key"] in keys}
+    except Exception:
+        return {}
+
+
+def set_settings(values: dict[str, str | None]) -> None:
+    with connect() as db:
+        db.execute("begin immediate")
+        for key, value in values.items():
+            if value is None or value == "":
+                db.execute("delete from app_settings where key=?", (key,))
+            else:
+                db.execute(
+                    "insert into app_settings(key, value, updated) values(?, ?, CURRENT_TIMESTAMP) "
+                    "on conflict(key) do update set value=excluded.value, updated=CURRENT_TIMESTAMP",
+                    (key, value),
+                )

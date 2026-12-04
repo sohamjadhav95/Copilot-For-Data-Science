@@ -100,6 +100,13 @@ class AuthLoginInput(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class AdminLLMInput(BaseModel):
+    base_url: str = Field(min_length=8, max_length=300)
+    model: str = Field(min_length=1, max_length=160)
+    api_key: str | None = Field(default=None, max_length=300)
+    clear_api_key: bool = False
+
+
 class ChatInput(BaseModel):
     prompt: str = Field(min_length=1, max_length=6000)
     dataset_id: str | None = None
@@ -135,7 +142,8 @@ def health():
 
 @app.get("/api/auth/me")
 def auth_me(request: Request):
-    return {"auth_required": auth.auth_required(), "user": auth.optional_user(request)}
+    user = auth.optional_user(request)
+    return {"auth_required": auth.auth_required(), "user": user, "is_admin": auth.is_admin(user)}
 
 
 @app.post("/api/auth/register", status_code=201)
@@ -192,6 +200,55 @@ def status():
         "auth_required": auth.auth_required(),
         "max_upload_bytes": data.max_bytes(),
     }
+
+
+def _mask_key(key: str) -> str:
+    if not key:
+        return ""
+    return "••••" + key[-4:] if len(key) >= 4 else "••••"
+
+
+def _admin_llm_payload() -> dict:
+    cfg = agent.configuration()
+    overrides = storage.get_settings()
+    return {
+        "base_url": cfg["base"],
+        "model": cfg["model"],
+        "has_api_key": bool(cfg["key"]),
+        "api_key_hint": _mask_key(cfg["key"]),
+        "source": "database" if any(overrides.values()) else "env",
+    }
+
+
+@app.get("/api/admin/llm")
+def get_admin_llm(_admin: dict = Depends(auth.require_admin)):
+    return _admin_llm_payload()
+
+
+@app.post("/api/admin/llm")
+def update_admin_llm(body: AdminLLMInput, _admin: dict = Depends(auth.require_admin)):
+    base_url = body.base_url.strip().rstrip("/")
+    if not base_url.startswith(("https://", "http://")):
+        raise HTTPException(422, "Enter a valid http:// or https:// provider Base URL.")
+    model = body.model.strip()
+    if not model:
+        raise HTTPException(422, "Enter a model name.")
+    updates: dict[str, str | None] = {
+        "llm_base_url": base_url,
+        "llm_model": model,
+    }
+    if body.clear_api_key:
+        updates["llm_api_key"] = None
+    elif body.api_key and body.api_key.strip():
+        updates["llm_api_key"] = auth.encrypt_secret(body.api_key.strip())
+    storage.set_settings(updates)
+    return _admin_llm_payload()
+
+
+@app.post("/api/admin/llm/reset")
+def reset_admin_llm(_admin: dict = Depends(auth.require_admin)):
+    storage.set_settings({"llm_base_url": None, "llm_model": None, "llm_api_key": None})
+    return _admin_llm_payload()
 
 
 @app.get("/api/sessions")

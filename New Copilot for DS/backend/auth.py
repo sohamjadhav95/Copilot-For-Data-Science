@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from fastapi import HTTPException, Request, Response
+from fastapi import Depends, HTTPException, Request, Response
 
 from . import storage
 
@@ -179,6 +179,74 @@ def current_user(request: Request) -> dict:
     user = optional_user(request)
     if not user:
         raise HTTPException(401, "Sign in to access your workspace.")
+    return user
+
+
+def _derive_keys() -> tuple[bytes, bytes]:
+    secret = session_secret()
+    enc_key = hashlib.sha256(b"enc:" + secret).digest()
+    mac_key = hashlib.sha256(b"mac:" + secret).digest()
+    return enc_key, mac_key
+
+
+def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out.extend(hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest())
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_secret(plaintext: str) -> str:
+    enc_key, mac_key = _derive_keys()
+    nonce = secrets.token_bytes(16)
+    raw = plaintext.encode("utf-8")
+    stream = _keystream(enc_key, nonce, len(raw))
+    ct = bytes(a ^ b for a, b in zip(raw, stream))
+    mac = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    return f"enc1${_b64u_encode(nonce)}${_b64u_encode(ct)}${_b64u_encode(mac)}"
+
+
+def decrypt_secret(stored: str) -> str:
+    if not stored:
+        return ""
+    if not stored.startswith("enc1$"):
+        return stored
+    try:
+        _, nonce_s, ct_s, mac_s = stored.split("$", 3)
+        nonce = _b64u_decode(nonce_s)
+        ct = _b64u_decode(ct_s)
+        mac = _b64u_decode(mac_s)
+        if nonce is None or ct is None or mac is None:
+            return ""
+        enc_key, mac_key = _derive_keys()
+        expected = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(mac, expected):
+            return ""
+        stream = _keystream(enc_key, nonce, len(ct))
+        return bytes(a ^ b for a, b in zip(ct, stream)).decode("utf-8")
+    except Exception:
+        return ""
+
+
+def is_admin(user: dict | None) -> bool:
+    if not user:
+        return False
+    if not auth_required():
+        return True
+    raw = os.getenv("ADMIN_EMAIL", "").strip()
+    if raw:
+        allowed = {e.strip().lower() for e in raw.split(",") if e.strip()}
+        return user.get("email", "").lower() in allowed
+    with storage.connect() as db:
+        first = db.execute("SELECT id FROM users ORDER BY rowid ASC LIMIT 1").fetchone()
+    return bool(first and first["id"] == user.get("id"))
+
+
+def require_admin(user: dict = Depends(current_user)) -> dict:
+    if not is_admin(user):
+        raise HTTPException(403, "Admin access required.")
     return user
 
 

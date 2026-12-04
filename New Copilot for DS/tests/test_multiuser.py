@@ -253,6 +253,66 @@ class MultiUserTests(unittest.TestCase):
                 # Bob has his own independent quota
                 self.assertEqual(bob.post(f"/api/sessions/{bsid}/chat", json={"prompt": "one"}).status_code, 200)
 
+    def test_admin_llm_settings_db_override(self):
+        alice = self._client()
+        bob = self._client()
+        alice.post("/api/auth/register", json={"email": "alice@admin.io", "password": "password123"})
+        bob.post("/api/auth/register", json={"email": "bob@admin.io", "password": "password123"})
+
+        self.assertTrue(alice.get("/api/auth/me").json()["is_admin"])
+        self.assertFalse(bob.get("/api/auth/me").json()["is_admin"])
+
+        self.assertEqual(bob.get("/api/admin/llm").status_code, 403)
+        self.assertEqual(
+            bob.post("/api/admin/llm", json={"base_url": "https://openrouter.ai/api/v1", "model": "x"}).status_code,
+            403,
+        )
+
+        saved = alice.post(
+            "/api/admin/llm",
+            json={
+                "base_url": "https://openrouter.ai/api/v1",
+                "model": "openai/gpt-4o-mini",
+                "api_key": "sk-test-secret-9999",
+            },
+        )
+        self.assertEqual(saved.status_code, 200)
+        body = saved.json()
+        self.assertEqual(body["base_url"], "https://openrouter.ai/api/v1")
+        self.assertEqual(body["model"], "openai/gpt-4o-mini")
+        self.assertTrue(body["has_api_key"])
+        self.assertEqual(body["api_key_hint"], "••••9999")
+        self.assertEqual(body["source"], "database")
+        self.assertNotIn("sk-test-secret-9999", json.dumps(body))
+
+        # Raw stored API key is encrypted in DB
+        with storage.connect() as db:
+            raw_stored = db.execute("SELECT value FROM app_settings WHERE key='llm_api_key'").fetchone()["value"]
+        self.assertTrue(raw_stored.startswith("enc1$"))
+        self.assertNotIn("sk-test-secret-9999", raw_stored)
+
+        # agent.configuration() immediately picks up decrypted DB values
+        cfg = agent.configuration()
+        self.assertEqual(cfg["base"], "https://openrouter.ai/api/v1")
+        self.assertEqual(cfg["model"], "openai/gpt-4o-mini")
+        self.assertEqual(cfg["key"], "sk-test-secret-9999")
+
+        status_res = alice.get("/api/status").json()
+        self.assertTrue(status_res["configured"])
+        self.assertEqual(status_res["model"], "openai/gpt-4o-mini")
+
+        # Reset reverts to env defaults
+        reset = alice.post("/api/admin/llm/reset")
+        self.assertEqual(reset.status_code, 200)
+        self.assertEqual(reset.json()["source"], "env")
+        self.assertFalse(reset.json()["has_api_key"])
+        self.assertEqual(agent.configuration()["key"], "")
+
+        # ADMIN_EMAIL transfers privilege
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "bob@admin.io"}):
+            self.assertEqual(alice.get("/api/admin/llm").status_code, 403)
+            self.assertEqual(bob.get("/api/admin/llm").status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

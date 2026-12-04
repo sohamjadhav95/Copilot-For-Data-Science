@@ -5,7 +5,7 @@ import {reviewProposal} from "./review.js";
 
 let ws, dataset, activeOutput="", activeTab="output", busy=false, provider, pending=null;
 let liveFrame=null, outputKey="", navToken=0;
-let sourceMode=false, requestedRefresh=null, allSessions=[];
+let sourceMode=false, requestedRefresh=null, allSessions=[], authInfo={auth_required:false,user:null,is_admin:true};
 const sheet=new Sheet(notice,manualEdit,restoreVersion,updateContext);
 mountIcons();
 function applyTheme(theme){
@@ -80,11 +80,63 @@ $("close").onclick=()=>$("dialog").close();
 $("dialog").onclick=e=>{if(e.target===$("dialog")) $("dialog").close()};
 $("output-tab").onclick=()=>chooseTab("output");
 $("dataset-tab").onclick=()=>chooseTab("dataset");
-$("connection").onclick=()=>{
+async function syncStatus(){
+  const status=await request("/status");
+  provider=status;
+  $("provider-status").textContent=status.configured?"AI configured":"Connect AI";
+  $("connection").classList.toggle("connected",status.configured);
+  return status;
+}
+$("connection").onclick=async()=>{
+  if(!authInfo.is_admin){
+    const box=el("div",undefined,"dialog-help");
+    box.append(el("p",provider?.configured ? "Configured model: "+provider.model+". Connection is checked when you send a message." :
+      "The workspace administrator has not configured an AI provider yet."));
+    box.append(el("p","For generation the provider receives your request, column profiles, up to three sample rows, and relevant output context. Dashboard design also uses computed totals and complete result tables computed locally for the requested page."));
+    showDialog("AI connection",box);
+    return;
+  }
   const box=el("div",undefined,"dialog-help");
-  box.append(el("p",provider?.configured ? "Configured model: "+provider.model+". Connection is checked when you send a message." :
-    "Set LLM_API_KEY in the project’s .env file, then restart the local server. Copy .env.example to .env to get started."));
-  box.append(el("p","For generation the provider receives your request, column profiles, up to three sample rows, and relevant output context. Dashboard design also uses computed totals and complete result tables computed locally for the requested page. Uploading and browsing run locally."));
+  try{
+    const cfg=await request("/admin/llm");
+    const statusLine=el("p","Source: "+(cfg.source==="database"?"Database override":"Environment defaults")+(cfg.has_api_key?" · Key: "+cfg.api_key_hint:" · No API key set"));
+    const form=el("form",undefined,"auth-form");
+    const lUrl=el("label","Provider Base URL","auth-field"), iUrl=el("input");
+    iUrl.type="url";iUrl.required=true;iUrl.value=cfg.base_url;iUrl.placeholder="https://api.groq.com/openai/v1";lUrl.append(iUrl);
+    const lModel=el("label","Model","auth-field"), iModel=el("input");
+    iModel.type="text";iModel.required=true;iModel.value=cfg.model;iModel.placeholder="openai/gpt-oss-120b";lModel.append(iModel);
+    const lKey=el("label","API Key","auth-field"), iKey=el("input");
+    iKey.type="password";iKey.autocomplete="off";
+    iKey.placeholder=cfg.has_api_key?"Leave blank to keep ("+cfg.api_key_hint+")":"Paste provider API key";
+    lKey.append(iKey);
+    const errEl=el("p","","auth-error");errEl.hidden=true;
+    const actions=el("div",undefined,"dialog-actions");
+    const save=el("button","Save settings","primary");save.type="submit";
+    const reset=el("button","Reset to env");reset.type="button";
+    actions.append(save,reset);
+    form.append(lUrl,lModel,lKey,errEl,actions);
+    form.onsubmit=async ev=>{
+      ev.preventDefault();errEl.hidden=true;save.disabled=true;reset.disabled=true;
+      try{
+        const payload={base_url:iUrl.value.trim(),model:iModel.value.trim()};
+        if(iKey.value.trim())payload.api_key=iKey.value.trim();
+        await post("/admin/llm",payload);
+        await syncStatus();$("dialog").close();notice("AI provider settings saved.");
+      }catch(e){errEl.textContent=e.message;errEl.hidden=false}
+      finally{save.disabled=false;reset.disabled=false}
+    };
+    reset.onclick=async()=>{
+      errEl.hidden=true;save.disabled=true;reset.disabled=true;
+      try{
+        await post("/admin/llm/reset",{});
+        await syncStatus();$("dialog").close();notice("Reverted AI settings to environment defaults.");
+      }catch(e){errEl.textContent=e.message;errEl.hidden=false}
+      finally{save.disabled=false;reset.disabled=false}
+    };
+    box.append(statusLine,form);
+  }catch(e){
+    box.append(el("p",e.message));
+  }
   showDialog("AI connection",box);
 };
 $("new-workspace").onclick=()=>{
@@ -512,6 +564,7 @@ $("auth-tab-login").onclick=()=>setAuthMode("login");
 $("auth-tab-register").onclick=()=>setAuthMode("register");
 
 function showAccount(auth){
+  authInfo=auth||{auth_required:true,user:null,is_admin:false};
   const active=Boolean(auth?.auth_required && auth?.user);
   $("account-email").textContent=active?(auth.user.name||auth.user.email):"";
   $("account-email").hidden=!active;
@@ -526,10 +579,11 @@ $("auth-form").onsubmit=async event=>{
   try{
     const path=authMode==="register"?"/auth/register":"/auth/login";
     const body=authMode==="register"?{email,password,name}:{email,password};
-    const res=await post(path,body);
+    await post(path,body);
     $("auth-password").value="";
     $("auth-gate").hidden=true;
-    showAccount({auth_required:true,user:res.user});
+    const me=await request("/auth/me");
+    showAccount(me);
     await loadWorkspace();
   }catch(error){
     $("auth-error").textContent=error.message;
@@ -548,15 +602,13 @@ $("sign-out").onclick=async()=>{
 };
 
 async function loadWorkspace(){
-  const [status,sessions]=await Promise.all([request("/status"),request("/sessions")]);
+  const [status,sessions]=await Promise.all([syncStatus(),request("/sessions")]);
   let list=sessions;
   if(!list.length){
     const created=await post("/sessions",{name:"Untitled analysis"});
     list=[created];
   }
   allSessions=list;
-  provider=status;$("provider-status").textContent=status.configured?"AI configured":"Connect AI";
-  $("connection").classList.toggle("connected",status.configured);
   const saved=localStorage.getItem("ds-workspace");
   const linked=new URLSearchParams(location.search).get("workspace");
   await navigate([linked,saved,"trading-reference"].find(id=>list.some(s=>s.id===id))||list[0].id);

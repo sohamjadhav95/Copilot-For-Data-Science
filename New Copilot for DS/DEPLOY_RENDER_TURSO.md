@@ -36,12 +36,14 @@ Push this project to a GitHub repository.
 | `LLM_API_KEY` | Your Groq API key (`gsk_...`) |
 
 Optional overrides:
+- `ADMIN_EMAIL`: Comma-separated admin email(s) allowed to edit provider settings in the UI (if unset, the **first registered user** is automatically Admin)
 - `PUBLIC_ORIGIN`: `https://<your-service>.onrender.com`
 - `RATE_LIMIT_PER_MIN`: `6`
 - `RATE_LIMIT_PER_DAY`: `60`
 - `MAX_UPLOAD_MB`: `5`
 
 4. Click **Deploy Web Service**. Once live, open `https://<your-service>.onrender.com` and create your first account!
+5. **Switch AI provider/model anytime (no Render restart needed):** Sign in as Admin -> click the **Workspaces** icon -> click **AI configured** -> update Base URL, Model, or API Key directly in Turso DB (`app_settings` table, encrypted at rest with `SESSION_SECRET`).
 
 ---
 

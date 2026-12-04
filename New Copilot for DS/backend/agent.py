@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .data import Calculation, DataError, calculate
 from .edits import Plan
-from . import reports, frames, analysis, memory
+from . import reports, frames, analysis, memory, storage, auth
 from .analysis import Analysis
 
 
@@ -77,11 +77,14 @@ OUTPUT = TypeAdapter(Annotated[Reply | Artifact | Queries | Plan | Reuse | PageR
 
 
 def configuration():
+    overrides = storage.get_settings()
     raw_max = os.getenv("LLM_MAX_TOKENS", "").strip()
+    raw_key = overrides.get("llm_api_key")
+    key = (auth.decrypt_secret(raw_key) if raw_key else os.getenv("LLM_API_KEY", "")).strip()
     return {
-        "base": os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/"),
-        "model": os.getenv("LLM_MODEL", "openai/gpt-oss-120b"),
-        "key": os.getenv("LLM_API_KEY", "").strip(),
+        "base": (overrides.get("llm_base_url") or os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")).strip().rstrip("/"),
+        "model": (overrides.get("llm_model") or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")).strip(),
+        "key": key,
         "reasoning_effort": os.getenv("LLM_REASONING_EFFORT", "").strip(),
         "max_tokens": int(raw_max) if raw_max.isdigit() else 0,
     }
