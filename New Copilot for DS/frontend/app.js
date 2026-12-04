@@ -1,4 +1,4 @@
-import {$, el, post, request} from "./api.js";
+import {$, el, post, request, setUnauthorizedHandler} from "./api.js";
 import {openAdmin} from "./admin.js";
 import {Sheet} from "./dataset.js";
 import {icon,mountIcons} from "./icons.js";
@@ -165,13 +165,54 @@ function syncRefOptions(){
   sel.classList.toggle("active",Boolean(sel.value));
 }
 $("ref-session").onchange=()=>{$("ref-session").classList.toggle("active",Boolean($("ref-session").value))};
+function renameWorkspaceDialog(item){
+  const form=el("form"), label=el("label","Workspace name"), input=el("input");
+  input.required=true;input.maxLength=100;input.value=item.name;label.append(input);
+  const submit=el("button","Save name","primary");submit.type="submit";form.append(label,submit);
+  form.onsubmit=async event=>{
+    event.preventDefault();const nextName=input.value.trim();if(!nextName)return;submit.disabled=true;
+    try{
+      await request("/sessions/"+item.id,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:nextName})});
+      $("dialog").close();
+      if(ws?.id===item.id){ws.name=nextName;$("workspace-name").textContent=nextName}
+      await listSessions();
+      notice("Renamed workspace.");
+    }catch(error){notice(error.message)}finally{submit.disabled=false}
+  };
+  showDialog("Rename workspace",form);input.focus();input.select();
+}
+function deleteWorkspaceDialog(item){
+  const box=el("div",undefined,"dialog-help");
+  box.append(el("p",`Delete workspace "${item.name}" and all of its datasets, versions, dashboards, and chat history? This cannot be undone.`));
+  const actions=el("div",undefined,"dialog-actions");
+  const cancel=el("button","Cancel","button"), del=el("button","Delete workspace","primary");
+  cancel.type="button";del.type="button";
+  cancel.onclick=()=>$("dialog").close();
+  del.onclick=async()=>{
+    del.disabled=true;
+    try{
+      await request("/sessions/"+item.id,{method:"DELETE"});
+      $("dialog").close();
+      for(const k of ["ds-output-"+item.id,"ds-dataset-"+item.id])localStorage.removeItem(k);
+      let sessions=await request("/sessions");
+      if(!sessions.length){const created=await post("/sessions",{name:"My Workspace"});sessions=[created]}
+      allSessions=sessions;
+      if(ws?.id===item.id)await navigate(sessions[0].id);
+      else await listSessions();
+      notice("Deleted workspace.");
+    }catch(error){notice(error.message)}finally{del.disabled=false}
+  };
+  actions.append(cancel,del);box.append(actions);
+  showDialog("Delete workspace",box);
+}
 async function listSessions(){
   const sessions=await request("/sessions");
   allSessions=sessions;syncRefOptions();
-  const buttons=sessions.map(item=>{
+  const rows=sessions.map(item=>{
+    const wrap=el("div",undefined,"session-row");
     const button=el("button",undefined,"session-option");
     button.setAttribute("aria-label",item.name);
-    button.setAttribute("aria-current",String(item.id===ws.id));
+    button.setAttribute("aria-current",String(item.id===ws?.id));
     const body=el("span",undefined,"session-opt-body");
     body.append(el("span",item.name,"session-opt-title"));
     const meta=item.dataset_name?`${item.dataset_name} · ${item.version_count} ${item.version_count===1?"version":"versions"}`:"No dataset";
@@ -179,8 +220,15 @@ async function listSessions(){
     body.append(sub);
     button.append(icon("file"),body);
     button.onclick=()=>{if(!busy)navigate(item.id).then(()=>{if(innerWidth<850)toggleRail(false)}).catch(e=>notice(e.message))};
-    return button;
-  });$("session-list").replaceChildren(...buttons);
+    const rowActions=el("div",undefined,"session-row-actions");
+    const renBtn=el("button","✎","session-row-btn");renBtn.type="button";renBtn.title="Rename workspace";renBtn.setAttribute("aria-label","Rename workspace");
+    renBtn.onclick=e=>{e.stopPropagation();if(!busy)renameWorkspaceDialog(item)};
+    const delBtn=el("button","×","session-row-btn danger");delBtn.type="button";delBtn.title="Delete workspace";delBtn.setAttribute("aria-label","Delete workspace");
+    delBtn.onclick=e=>{e.stopPropagation();if(!busy)deleteWorkspaceDialog(item)};
+    rowActions.append(renBtn,delBtn);
+    wrap.append(button,rowActions);
+    return wrap;
+  });$("session-list").replaceChildren(...rows);
 }
 $("workspaces").onclick=()=>{const open=$("rail").hidden;toggleRail(open);if(open)listSessions().catch(e=>notice(e.message))};
 $("close-rail").onclick=()=>toggleRail(false);
@@ -239,7 +287,7 @@ function renderOutput() {
   const latest=rev && !ws.revisions.some(r=>r.artifact_id===rev.artifact_id && r.version>rev.version);
   $("update-output").hidden=!linked || !latest || linked.revision===rev?.data_revision;
   if(linked)$("update-output").textContent="Update to v"+linked.number;
-  $("output-foot").textContent=rev ? (linked ? linked.name+" · Dataset v"+rev.data_number : "No linked dataset")+"  /  Saved locally" : (activeOutput ? "Analysis saved locally" : "No saved output");
+  $("output-foot").textContent=rev ? (linked ? linked.name+" · Dataset v"+rev.data_number : "No linked dataset")+"  /  Saved" : (activeOutput ? "Analysis saved" : "No saved output");
   if(rev && latest){
     const redesign=el("button","Redesign","link-button measure-link");
     redesign.title="Generate a new visual design for this saved output";
@@ -476,7 +524,7 @@ function setDataset(id,force=false) {
   if(dataset) localStorage.setItem("ds-dataset-"+ws.id,dataset.id);
   const select=$("dataset-select");select.replaceChildren();
   for(const d of ws.datasets) select.add(new Option(d.name,d.id,false,d.id===dataset?.id));
-  if(dataset)updateContext();else $("context-name").textContent="No dataset";
+  if(dataset)updateContext();else{$("context-name").textContent="No dataset";$("float-context").textContent="No dataset"}
   $("dataset-tab").disabled=!dataset;
 }
 $("dataset-select").onchange=()=>{setDataset($("dataset-select").value);renderChat()};
@@ -487,7 +535,7 @@ async function navigate(id) {
   try{next=await request("/sessions/"+id)}catch(error){if(token===navToken)setBusy(false);throw error}
   if(token!==navToken)return;
   ws=next;localStorage.setItem("ds-workspace",id);$("workspace-name").textContent=ws.name;
-  $("prompt").value="";setBusy(false);notice();
+  $("prompt").value="";$("send").disabled=true;setBusy(false);notice();
   const latest=ws.messages.filter(m=>m.role==="assistant").at(-1);
   const savedOutput=localStorage.getItem("ds-output-"+ws.id);
   const exists=ws.revisions.some(r=>r.id===savedOutput) || ws.messages.some(m=>m.role==="assistant" && !m.revision_id && "m"+m.id===savedOutput);
@@ -541,7 +589,8 @@ $("composer").onsubmit=async event=>{
     if(response.type==="preview"){notice("Checking dashboard…");id=await preview(response.revision,response.repairable)}
     await refresh(selected);
     const latest=ws.messages.filter(m=>m.role==="assistant").at(-1);
-    selectOutput(id || "m"+latest.id);notice();
+    if(id || latest)selectOutput(id || "m"+latest.id);
+    notice();
   }catch(error){
     try{await refresh(selected)}catch{}
     notice(error.message);if(!$("prompt").value)$("prompt").value=prompt;
@@ -580,6 +629,10 @@ $("verify-back").onclick=()=>setAuthMode("login");
 
 function toggleAdminView(forceOpen){
   adminOpen=forceOpen!==undefined?Boolean(forceOpen):!adminOpen;
+  if(adminOpen){
+    toggleRail(false);
+    if(focused)toggleFocus();
+  }
   const studio=document.querySelector(".studio");
   if(studio)studio.hidden=adminOpen;
   $("admin-view").hidden=!adminOpen;
@@ -587,6 +640,29 @@ function toggleAdminView(forceOpen){
   if(adminOpen)openAdmin($("admin-view"),{onConfigChanged:syncStatus});
 }
 $("admin-toggle").onclick=()=>toggleAdminView();
+
+function clearWorkspaceView(){
+  ws=null;dataset=null;activeOutput="";outputKey="";allSessions=[];
+  $("messages").replaceChildren();
+  $("stage").replaceChildren();
+  $("history").replaceChildren();
+  $("session-list").replaceChildren();
+  $("workspace-name").textContent="Workspace";
+  $("context-name").textContent="No dataset";
+  $("float-context").textContent="No dataset";
+  toggleRail(false);
+  toggleAdminView(false);
+  showAccount(null);
+}
+
+setUnauthorizedHandler(()=>{
+  if(!authInfo?.auth_required)return;
+  clearWorkspaceView();
+  $("auth-gate").hidden=false;
+  setAuthMode("login");
+  $("auth-error").textContent="Your session has ended. Please sign in again.";
+  $("auth-error").hidden=false;
+});
 
 function showAccount(auth){
   authInfo=auth||{auth_required:true,user:null,is_admin:false};
@@ -660,8 +736,7 @@ $("sign-out").onclick=async()=>{
   for(const key of Object.keys(localStorage)){
     if(key==="ds-workspace" || key.startsWith("ds-output-") || key.startsWith("ds-dataset-"))localStorage.removeItem(key);
   }
-  toggleAdminView(false);
-  showAccount(null);
+  clearWorkspaceView();
   $("auth-gate").hidden=false;
   setAuthMode("login");
 };

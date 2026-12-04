@@ -15,7 +15,11 @@ class AdminWorkstationTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         auth.limiter.reset()
+        auth.auth_limiter.reset()
+        storage.invalidate_caches()
         self.addCleanup(auth.limiter.reset)
+        self.addCleanup(auth.auth_limiter.reset)
+        self.addCleanup(storage.invalidate_caches)
         self.env = patch.dict(
             os.environ,
             {
@@ -262,11 +266,14 @@ class AdminWorkstationTests(unittest.TestCase):
             bad_code = new_user.post("/api/auth/verify-email", json={"email": "verifyme@example.com", "code": "000000" if code != "000000" else "999999"})
             self.assertEqual(bad_code.status_code, 400)
 
-            # Correct code verifies, sets cookie, and seeds starter workspaces
+            # Correct code verifies, sets cookie, and creates one clean starter workspace
             ok_code = new_user.post("/api/auth/verify-email", json={"email": "verifyme@example.com", "code": code})
             self.assertEqual(ok_code.status_code, 200)
             self.assertIn(auth.COOKIE_NAME, ok_code.cookies)
-            self.assertGreaterEqual(len(new_user.get("/api/sessions").json()), 2)
+            sessions_list = new_user.get("/api/sessions").json()
+            self.assertEqual(len(sessions_list), 1)
+            self.assertEqual(sessions_list[0]["name"], "My Workspace")
+            self.assertEqual(new_user.get(f"/api/sessions/{sessions_list[0]['id']}").json()["messages"], [])
 
     def test_brevo_http_mailer_and_admin_test_endpoint(self):
         admin = self._client()
@@ -308,6 +315,23 @@ class AdminWorkstationTests(unittest.TestCase):
         self.assertEqual(captured[0][1]["api-key"], "xkeysib-test-secret-4321")
         self.assertEqual(captured[0][2]["sender"]["email"], "mail.sohamjadhav@gmail.com")
         self.assertEqual(captured[0][2]["to"], [{"email": "mail.sohamjadhav@gmail.com"}])
+
+    def test_admin_password_reset_and_cache_invalidation(self):
+        admin = self._client()
+        bob = self._client()
+        admin.post("/api/auth/register", json={"email": "mail.sohamjadhav@gmail.com", "password": "password123"})
+        bob_uid = bob.post("/api/auth/register", json={"email": "bob@user.com", "password": "password123"}).json()["user"]["id"]
+
+        # Warm settings cache, then update max_upload_mb and verify upload cap respects it
+        self.assertEqual(admin.get("/api/status").json()["max_upload_bytes"], 10 * 1024 * 1024)
+        admin.post("/api/admin/limits", json={"rate_limit_per_min": 5, "rate_limit_per_day": 50, "max_upload_mb": 2}).raise_for_status()
+        self.assertEqual(admin.get("/api/status").json()["max_upload_bytes"], 2 * 1024 * 1024)
+
+        # Admin resets Bob's password -> old session cookie revoked immediately, new password works
+        admin.patch(f"/api/admin/users/{bob_uid}", json={"new_password": "newpassword999"}).raise_for_status()
+        self.assertEqual(bob.get("/api/sessions").status_code, 401)
+        self.assertEqual(bob.post("/api/auth/login", json={"email": "bob@user.com", "password": "password123"}).status_code, 401)
+        self.assertEqual(bob.post("/api/auth/login", json={"email": "bob@user.com", "password": "newpassword999"}).status_code, 200)
 
 
 if __name__ == "__main__":

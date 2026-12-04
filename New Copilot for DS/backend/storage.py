@@ -2,6 +2,8 @@
 import json
 import os
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -11,6 +13,23 @@ from .data import profile
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_USER_ID = "local"
+_CACHE_LOCK = threading.Lock()
+_CACHE_TTL = 10.0
+_SETTINGS_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+_KEYS_CACHE: dict[str, tuple[float, list[dict]]] = {}
+
+
+def _cache_scope() -> str:
+    url = os.getenv("TURSO_DATABASE_URL", "").strip()
+    if url:
+        return "turso:" + url
+    return "sqlite:" + str(os.getenv("COPILOT_STORAGE", ROOT / "storage"))
+
+
+def invalidate_caches() -> None:
+    with _CACHE_LOCK:
+        _SETTINGS_CACHE.clear()
+        _KEYS_CACHE.clear()
 
 
 def is_turso() -> bool:
@@ -27,6 +46,7 @@ def connect():
         db = turso.TursoConnection(
             os.environ["TURSO_DATABASE_URL"],
             os.getenv("TURSO_AUTH_TOKEN", ""),
+            client=turso.shared_client(),
         )
         db.execute("pragma foreign_keys=on")
         try:
@@ -173,6 +193,7 @@ def init():
         # A stopped browser can leave an uncommitted preview.
         db.execute("delete from revisions where state in ('pending','retry') and created < datetime('now','-1 day')")
         db.execute("delete from activity_events where created < datetime('now','-90 day')")
+    invalidate_caches()
 
 
 def add_data(db, sid, name, raw, columns, rows, stats):
@@ -256,6 +277,18 @@ def create_revision(db, sid, data_revision, result, base=None, published=False, 
     return rid
 
 
+def delete_session(db, sid: str, user_id: str) -> bool:
+    if not db.execute("select 1 from sessions where id=? and user_id=?", (sid, user_id)).fetchone():
+        return False
+    db.execute("delete from proposals where dataset_id in (select id from datasets where session_id=?)", (sid,))
+    db.execute("delete from revisions where session_id=?", (sid,))
+    db.execute("delete from messages where session_id=?", (sid,))
+    db.execute("delete from data_versions where dataset_id in (select id from datasets where session_id=?)", (sid,))
+    db.execute("delete from datasets where session_id=?", (sid,))
+    db.execute("delete from sessions where id=? and user_id=?", (sid, user_id))
+    return True
+
+
 def _db_ready() -> bool:
     if is_turso():
         return True
@@ -266,12 +299,22 @@ def _db_ready() -> bool:
 def get_settings(keys: tuple[str, ...] | None = ("llm_base_url", "llm_model", "llm_api_key")) -> dict[str, str]:
     if not _db_ready():
         return {}
+    scope = _cache_scope()
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _SETTINGS_CACHE.get(scope)
+        if cached and cached[0] > now:
+            all_rows = cached[1]
+            return dict(all_rows) if keys is None else {k: v for k, v in all_rows.items() if k in keys}
     try:
         with connect() as db:
             rows = db.execute("select key, value from app_settings").fetchall()
+        all_rows = {r["key"]: r["value"] for r in rows}
+        with _CACHE_LOCK:
+            _SETTINGS_CACHE[scope] = (now + _CACHE_TTL, all_rows)
         if keys is None:
-            return {r["key"]: r["value"] for r in rows}
-        return {r["key"]: r["value"] for r in rows if r["key"] in keys}
+            return dict(all_rows)
+        return {k: v for k, v in all_rows.items() if k in keys}
     except Exception:
         return {}
 
@@ -288,6 +331,7 @@ def set_settings(values: dict[str, str | None]) -> None:
                     "on conflict(key) do update set value=excluded.value, updated=CURRENT_TIMESTAMP",
                     (key, value),
                 )
+    invalidate_caches()
 
 
 def log_event(
@@ -338,9 +382,17 @@ def log_event(
 def list_active_llm_keys() -> list[dict]:
     if not _db_ready():
         return []
+    scope = _cache_scope()
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _KEYS_CACHE.get(scope)
+        if cached and cached[0] > now:
+            return [dict(r) for r in cached[1]]
     try:
         with connect() as db:
-            rows = db.execute("select * from llm_keys where enabled=1 order by priority asc, created asc").fetchall()
+            rows = [dict(r) for r in db.execute("select * from llm_keys where enabled=1 order by priority asc, created asc")]
+        with _CACHE_LOCK:
+            _KEYS_CACHE[scope] = (now + _CACHE_TTL, rows)
         return [dict(r) for r in rows]
     except Exception:
         return []
@@ -361,5 +413,6 @@ def record_key_usage(key_id: str | None, tokens: int = 0, error: str | None = No
                    where id = ?""",
                 (max(0, int(tokens or 0)), err_msg, key_id),
             )
+        invalidate_caches()
     except Exception:
         pass

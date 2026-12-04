@@ -89,8 +89,10 @@ def unique_fields(pairs):
 
 
 def parse_file(name, raw):
-    if not raw or len(raw) > MAX_BYTES:
-        raise DataError("Choose a nonempty file no larger than 10 MiB.")
+    limit = max_bytes()
+    if not raw or len(raw) > limit:
+        limit_mb = int(round(limit / (1024 * 1024)))
+        raise DataError(f"Choose a nonempty file no larger than {limit_mb} MiB.")
     ext = Path(name).suffix.lower()
     try:
         if ext == ".csv":

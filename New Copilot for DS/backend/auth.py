@@ -313,3 +313,46 @@ class RateLimiter:
 
 
 limiter = RateLimiter()
+
+
+def client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
+class AuthRateLimiter:
+    """Per-IP sliding-window brute-force protection for auth endpoints."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._login_hits: dict[str, deque[float]] = {}
+        self._reg_hits: dict[str, deque[float]] = {}
+
+    def _prune_and_check(self, buckets: dict[str, deque[float]], key: str, limit: int, window_s: float, detail: str) -> None:
+        if not auth_required() or limit <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - window_s
+        with self._lock:
+            q = buckets.setdefault(key, deque())
+            while q and q[0] < cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                raise HTTPException(429, detail)
+            q.append(now)
+
+    def check_login(self, ip: str) -> None:
+        self._prune_and_check(self._login_hits, ip, 20, 600.0, "Too many sign-in attempts. Please wait a few minutes.")
+
+    def check_register(self, ip: str) -> None:
+        self._prune_and_check(self._reg_hits, ip, 10, 3600.0, "Too many registration attempts from this network. Please try again later.")
+
+    def reset(self) -> None:
+        with self._lock:
+            self._login_hits.clear()
+            self._reg_hits.clear()
+
+
+auth_limiter = AuthRateLimiter()

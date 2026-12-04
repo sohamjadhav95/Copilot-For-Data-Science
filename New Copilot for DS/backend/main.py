@@ -8,6 +8,7 @@ import os
 import secrets
 import sqlite3
 import time
+import traceback
 from urllib.parse import quote
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
@@ -88,6 +89,12 @@ async def local_boundaries(request: Request, call_next):
 @app.exception_handler(data.DataError)
 async def data_error(_request, exc):
     return JSONResponse({"detail": str(exc)}, status_code=422)
+
+
+@app.exception_handler(Exception)
+async def unhandled_error(_request, exc):
+    traceback.print_exc()
+    return JSONResponse({"detail": "An internal error occurred. Please try again."}, status_code=500)
 
 
 class SessionInput(BaseModel):
@@ -179,8 +186,17 @@ def _issue_otp(email: str) -> str:
     return code
 
 
+def _ensure_starter_workspace(user_id: str) -> None:
+    with storage.connect() as db:
+        db.execute("begin immediate")
+        if db.execute("select 1 from sessions where user_id=? limit 1", (user_id,)).fetchone():
+            return
+        db.execute("insert into sessions(id, name, user_id) values(?,?,?)", (storage.uid(), "My Workspace", user_id))
+
+
 @app.post("/api/auth/register", status_code=201)
 async def auth_register(body: AuthRegisterInput, request: Request):
+    auth.auth_limiter.check_register(auth.client_ip(request))
     email = auth.normalize_email(body.email)
     auth.validate_password(body.password)
     display_name = body.name.strip() or email.split("@", 1)[0]
@@ -213,8 +229,7 @@ async def auth_register(body: AuthRegisterInput, request: Request):
         storage.log_event(uid, "register_pending_verify", detail=email)
         return JSONResponse({"verification_required": True, "email": email}, status_code=202)
 
-    await run_in_threadpool(sample.seed, uid)
-    await run_in_threadpool(trading_sample.seed, uid)
+    await run_in_threadpool(_ensure_starter_workspace, uid)
     storage.log_event(uid, "register", detail=email)
     resp = JSONResponse({"user": {"id": uid, "email": email, "name": display_name, "role": role}}, status_code=201)
     auth.set_session_cookie(resp, request, uid, token_version=1)
@@ -223,6 +238,7 @@ async def auth_register(body: AuthRegisterInput, request: Request):
 
 @app.post("/api/auth/verify-email")
 async def auth_verify_email(body: VerifyEmailInput, request: Request):
+    auth.auth_limiter.check_login(auth.client_ip(request))
     email = auth.normalize_email(body.email)
     code = "".join(ch for ch in body.code if ch.isdigit())
     if len(code) != 6:
@@ -245,8 +261,7 @@ async def auth_verify_email(body: VerifyEmailInput, request: Request):
     if user_row["status"] != "active":
         raise HTTPException(403, "This account has been suspended. Contact an administrator.")
     uid = user_row["id"]
-    await run_in_threadpool(sample.seed, uid)
-    await run_in_threadpool(trading_sample.seed, uid)
+    await run_in_threadpool(_ensure_starter_workspace, uid)
     storage.log_event(uid, "email_verified", detail=email)
     tv = int(user_row["token_version"] or 1)
     resp = JSONResponse({"user": {"id": uid, "email": user_row["email"], "name": user_row["name"], "role": user_row["role"]}})
@@ -275,6 +290,7 @@ async def auth_resend_code(body: ResendCodeInput):
 
 @app.post("/api/auth/login")
 async def auth_login(body: AuthLoginInput, request: Request):
+    auth.auth_limiter.check_login(auth.client_ip(request))
     email = auth.normalize_email(body.email)
     with storage.connect() as db:
         row = db.execute(
@@ -389,6 +405,27 @@ def new_session(body: SessionInput, user: dict = Depends(auth.current_user)):
     return {"id": sid}
 
 
+@app.patch("/api/sessions/{sid}")
+def rename_session(sid: str, body: SessionInput, user: dict = Depends(auth.current_user)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, "Enter a workspace name.")
+    with storage.connect() as db:
+        check_session(db, sid, user["id"])
+        db.execute("update sessions set name=? where id=? and user_id=?", (name, sid, user["id"]))
+    return {"id": sid, "name": name}
+
+
+@app.delete("/api/sessions/{sid}")
+def remove_session(sid: str, user: dict = Depends(auth.current_user)):
+    with storage.connect() as db:
+        db.execute("begin immediate")
+        if not storage.delete_session(db, sid, user["id"]):
+            raise HTTPException(404, "Workspace not found.")
+    storage.log_event(user["id"], "session_deleted", session_id=sid)
+    return {"deleted": True}
+
+
 @app.get("/api/sessions/{sid}")
 def workspace(sid: str, user: dict = Depends(auth.current_user)):
     with storage.connect() as db:
@@ -476,47 +513,51 @@ async def chat(sid: str, body: ChatInput, user: dict = Depends(auth.current_user
     prompt = body.prompt.strip()
     if not prompt:
         raise HTTPException(422, "Enter a message.")
-    try:
-        with storage.connect() as db:
-            check_session(db, sid, user["id"])
-            auth.limiter.check(user["id"], user_daily_limit=user.get("rate_limit_day"))
-    except HTTPException as exc:
-        if exc.status_code == 429:
-            storage.log_event(user["id"], "rate_limited", session_id=sid, status="error", detail=exc.detail)
-        raise
+    rate_limited_detail: str | None = None
     with storage.connect() as db:
         check_session(db, sid, user["id"])
-        dataset = require_dataset(db,sid,body.dataset_id,body.dataset_revision) if body.dataset_id else None
-        selected = storage.revision(db, sid, body.revision_id) if body.revision_id else None
-        if body.revision_id and (not selected or selected["state"] != "ready"):
-            raise HTTPException(404, "Selected output is unavailable.")
-        if selected and agent.is_redesign(prompt) and not body.refresh_output:
-            bound = selected["bound_version"] or selected["data_revision"]
-            if bound:
-                linked = db.execute("select dataset_id from data_versions where id=?", (bound,)).fetchone()
-                dataset = require_dataset(db,sid,linked["dataset_id"],bound)
+        try:
+            auth.limiter.check(user["id"], user_daily_limit=user.get("rate_limit_day"))
+        except HTTPException as exc:
+            if exc.status_code == 429:
+                storage.log_event(user["id"], "rate_limited", session_id=sid, status="error", detail=exc.detail, db=db)
+                rate_limited_detail = exc.detail
             else:
-                dataset = None
-        if body.refresh_output:
-            if not selected or not dataset:
-                raise HTTPException(422,"Choose a dataset and a saved dashboard to update.")
-            head = editor_api.require_version(db,sid,dataset["id"])
-            if selected["data_revision"] != head["original_revision"] or dataset["revision"] != head["id"]:
-                raise HTTPException(409,"Reopen the linked dataset's current version before updating the dashboard.")
-            latest = db.execute("select id from revisions where artifact_id=? and state='ready' order by version desc limit 1",(selected["artifact_id"],)).fetchone()
-            if latest["id"] != selected["id"]:
-                raise HTTPException(409,"Select the latest dashboard version to update it.")
-        recent = db.execute("select role,body from messages where session_id=? and role in ('user','assistant') order by id desc limit 4", (sid,)).fetchall()[::-1]
-        if dataset and dataset.get("version", 1) > 1:
-            v1 = db.execute("select id from data_versions where dataset_id=? and number=1", (dataset["id"],)).fetchone()
-            if v1:
-                dataset["baseline"] = storage.dataset(db, sid, dataset["id"], v1["id"])
-        if body.reference_session_id:
-            if body.reference_session_id == sid or not db.execute("select 1 from sessions where id=? and user_id=?", (body.reference_session_id, user["id"])).fetchone():
-                raise HTTPException(404, "Referenced workspace not found.")
-        refs = memory.recall(db, sid, prompt, explicit_sid=body.reference_session_id, user_id=user["id"])
-        ref_badges = [{"id": r["session_id"], "name": r["workspace_name"]} for r in refs]
-        storage.message(db, sid, "user", prompt, refs=ref_badges if body.reference_session_id else None)
+                raise
+        if rate_limited_detail is None:
+            dataset = require_dataset(db,sid,body.dataset_id,body.dataset_revision) if body.dataset_id else None
+            selected = storage.revision(db, sid, body.revision_id) if body.revision_id else None
+            if body.revision_id and (not selected or selected["state"] != "ready"):
+                raise HTTPException(404, "Selected output is unavailable.")
+            if selected and agent.is_redesign(prompt) and not body.refresh_output:
+                bound = selected["bound_version"] or selected["data_revision"]
+                if bound:
+                    linked = db.execute("select dataset_id from data_versions where id=?", (bound,)).fetchone()
+                    dataset = require_dataset(db,sid,linked["dataset_id"],bound)
+                else:
+                    dataset = None
+            if body.refresh_output:
+                if not selected or not dataset:
+                    raise HTTPException(422,"Choose a dataset and a saved dashboard to update.")
+                head = editor_api.require_version(db,sid,dataset["id"])
+                if selected["data_revision"] != head["original_revision"] or dataset["revision"] != head["id"]:
+                    raise HTTPException(409,"Reopen the linked dataset's current version before updating the dashboard.")
+                latest = db.execute("select id from revisions where artifact_id=? and state='ready' order by version desc limit 1",(selected["artifact_id"],)).fetchone()
+                if latest["id"] != selected["id"]:
+                    raise HTTPException(409,"Select the latest dashboard version to update it.")
+            recent = db.execute("select role,body from messages where session_id=? and role in ('user','assistant') order by id desc limit 4", (sid,)).fetchall()[::-1]
+            if dataset and dataset.get("version", 1) > 1:
+                v1 = db.execute("select id from data_versions where dataset_id=? and number=1", (dataset["id"],)).fetchone()
+                if v1:
+                    dataset["baseline"] = storage.dataset(db, sid, dataset["id"], v1["id"])
+            if body.reference_session_id:
+                if body.reference_session_id == sid or not db.execute("select 1 from sessions where id=? and user_id=?", (body.reference_session_id, user["id"])).fetchone():
+                    raise HTTPException(404, "Referenced workspace not found.")
+            refs = memory.recall(db, sid, prompt, explicit_sid=body.reference_session_id, user_id=user["id"])
+            ref_badges = [{"id": r["session_id"], "name": r["workspace_name"]} for r in refs]
+            storage.message(db, sid, "user", prompt, refs=ref_badges if body.reference_session_id else None)
+    if rate_limited_detail is not None:
+        raise HTTPException(429, rate_limited_detail)
     token = memory.CURRENT_REFS.set(refs)
     usage_log: list[dict] = []
     u_token = agent.USAGE_COLLECTOR.set(usage_log)

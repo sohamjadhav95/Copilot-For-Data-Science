@@ -361,6 +361,7 @@ def create_key(body: KeyCreateInput, admin: dict = Depends(auth.require_admin)):
             "INSERT INTO llm_keys(id, label, base_url, model, api_key_enc, priority, enabled) VALUES(?,?,?,?,?,?,?)",
             (kid, body.label.strip(), base_url, model, enc, body.priority, 1 if body.enabled else 0),
         )
+    storage.invalidate_caches()
     storage.log_event(admin["id"], "admin_key_add", model=model, key_id=kid, detail=body.label.strip())
     return _keys_payload()
 
@@ -410,6 +411,7 @@ def patch_key(kid: str, body: KeyPatchInput, admin: dict = Depends(auth.require_
         if updates:
             params.append(kid)
             db.execute(f"UPDATE llm_keys SET {', '.join(updates)} WHERE id=?", tuple(params))
+    storage.invalidate_caches()
     storage.log_event(admin["id"], "admin_key_update", key_id=kid, detail=", ".join(notes) or row["label"])
     return _keys_payload()
 
@@ -422,6 +424,7 @@ def delete_key(kid: str, admin: dict = Depends(auth.require_admin)):
         if not row:
             raise HTTPException(404, "Provider key not found.")
         db.execute("DELETE FROM llm_keys WHERE id=?", (kid,))
+    storage.invalidate_caches()
     storage.log_event(admin["id"], "admin_key_delete", key_id=kid, detail=row["label"])
     return _keys_payload()
 
@@ -436,17 +439,18 @@ async def test_key(kid: str):
     if not raw_key:
         return {"ok": False, "status": 500, "detail": "Stored key could not be decrypted with current SESSION_SECRET."}
     base = row["base_url"].rstrip("/")
+    payload: dict = {"model": row["model"], "messages": [{"role": "user", "content": "ping"}]}
+    if base.startswith("https://api.groq.com/") and row["model"].startswith("openai/gpt-oss-"):
+        payload.update(reasoning_effort="low", max_completion_tokens=32)
+    else:
+        payload["max_tokens"] = 16
     started = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=8)) as client:
             resp = await client.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {raw_key}"},
-                json={
-                    "model": row["model"],
-                    "messages": [{"role": "user", "content": "ping"}],
-                    "max_tokens": 8,
-                },
+                json=payload,
             )
         latency_ms = int((time.monotonic() - started) * 1000)
         if resp.is_success:

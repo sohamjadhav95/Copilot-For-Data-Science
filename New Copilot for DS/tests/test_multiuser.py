@@ -111,7 +111,11 @@ class MultiUserTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         auth.limiter.reset()
+        auth.auth_limiter.reset()
+        storage.invalidate_caches()
         self.addCleanup(auth.limiter.reset)
+        self.addCleanup(auth.auth_limiter.reset)
+        self.addCleanup(storage.invalidate_caches)
         self.env = patch.dict(
             os.environ,
             {
@@ -151,9 +155,13 @@ class MultiUserTests(unittest.TestCase):
 
         sessions = c.get("/api/sessions")
         self.assertEqual(sessions.status_code, 200)
-        names = {s["name"] for s in sessions.json()}
-        self.assertIn("Retail exploration", names)
-        self.assertTrue(any("Trading Log Analysis" in n for n in names))
+        list_s = sessions.json()
+        self.assertEqual(len(list_s), 1)
+        self.assertEqual(list_s[0]["name"], "My Workspace")
+        ws_detail = c.get(f"/api/sessions/{list_s[0]['id']}").json()
+        self.assertEqual(ws_detail["messages"], [])
+        self.assertEqual(ws_detail["revisions"], [])
+        self.assertEqual(ws_detail["datasets"], [])
 
         dup = c.post("/api/auth/register", json={"email": "alice@example.com", "password": "password123"})
         self.assertEqual(dup.status_code, 409)
@@ -175,6 +183,7 @@ class MultiUserTests(unittest.TestCase):
         ub = bob.post("/api/auth/register", json={"email": "bob@test.io", "password": "password123", "name": "Bob"}).json()["user"]
 
         alice_sid = alice.post("/api/sessions", json={"name": "Alice Secret Q4"}).json()["id"]
+        alice_q3_sid = alice.post("/api/sessions", json={"name": "Alice Q3 Summary"}).json()["id"]
         bob_sid = bob.post("/api/sessions", json={"name": "Bob Notes"}).json()["id"]
 
         did = alice.post(
@@ -228,8 +237,8 @@ class MultiUserTests(unittest.TestCase):
         with storage.connect() as db:
             recalled_for_bob = memory.recall(db, bob_sid, "Compare with Alice Secret Q4 or other workspaces", user_id=ub["id"])
             self.assertFalse(any(c["session_id"] == alice_sid for c in recalled_for_bob))
-            recalled_for_alice = memory.recall(db, alice_sid, "Check Retail exploration", user_id=ua["id"])
-            self.assertTrue(any(c["workspace_name"] == "Retail exploration" for c in recalled_for_alice))
+            recalled_for_alice = memory.recall(db, alice_sid, "Check Alice Q3 Summary", user_id=ua["id"])
+            self.assertTrue(any(c["session_id"] == alice_q3_sid for c in recalled_for_alice))
             # Ensure Bob only sees his own sessions in listing
             self.assertNotIn(alice_sid, {s["id"] for s in bob.get("/api/sessions").json()})
 
@@ -312,6 +321,41 @@ class MultiUserTests(unittest.TestCase):
         with patch.dict(os.environ, {"ADMIN_EMAIL": "bob@admin.io"}):
             self.assertEqual(alice.get("/api/admin/llm").status_code, 403)
             self.assertEqual(bob.get("/api/admin/llm").status_code, 200)
+
+    def test_workspace_rename_cascading_delete_and_auth_ratelimit(self):
+        alice = self._client()
+        bob = self._client()
+        alice.post("/api/auth/register", json={"email": "w1@test.io", "password": "password123"})
+        bob.post("/api/auth/register", json={"email": "w2@test.io", "password": "password123"})
+
+        sid = alice.post("/api/sessions", json={"name": "Draft Q1"}).json()["id"]
+        did = alice.post(f"/api/sessions/{sid}/datasets", params={"name": "q1.csv"}, content=b"A,B\n1,2\n").json()["id"]
+        rev = alice.get(f"/api/sessions/{sid}").json()["datasets"][0]["revision"]
+        alice.post(
+            f"/api/sessions/{sid}/datasets/{did}/proposals",
+            json={"base": rev, "plan": {"title": "Update", "operations": [{"action": "set", "row": 1, "column": "B", "value": 9}]}},
+        ).raise_for_status()
+
+        # Bob cannot rename or delete Alice's workspace
+        self.assertEqual(bob.patch(f"/api/sessions/{sid}", json={"name": "Stolen"}).status_code, 404)
+        self.assertEqual(bob.delete(f"/api/sessions/{sid}").status_code, 404)
+
+        # Alice can rename and cleanly delete workspace with cascading child rows
+        ren = alice.patch(f"/api/sessions/{sid}", json={"name": "Final Q1"})
+        self.assertEqual(ren.status_code, 200)
+        self.assertEqual(alice.get(f"/api/sessions/{sid}").json()["name"], "Final Q1")
+
+        dele = alice.delete(f"/api/sessions/{sid}")
+        self.assertEqual(dele.status_code, 200)
+        self.assertEqual(alice.get(f"/api/sessions/{sid}").status_code, 404)
+        self.assertEqual(alice.delete(f"/api/sessions/{sid}").status_code, 404)
+
+        # Login brute-force protection returns 429 after 20 failed attempts from same IP
+        for _ in range(20):
+            res = bob.post("/api/auth/login", json={"email": "w2@test.io", "password": "wrongpassword"})
+            self.assertEqual(res.status_code, 401)
+        blocked = bob.post("/api/auth/login", json={"email": "w2@test.io", "password": "password123"})
+        self.assertEqual(blocked.status_code, 429)
 
 
 if __name__ == "__main__":

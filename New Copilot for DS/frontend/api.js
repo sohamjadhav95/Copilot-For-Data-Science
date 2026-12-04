@@ -1,9 +1,12 @@
+let onUnauthorized = null;
+export function setUnauthorizedHandler(fn) { onUnauthorized = fn; }
 export async function request(path, options = {}) {
   const response = await fetch("/api" + path, {
     ...options, headers: {"X-Workspace-Request":"1", ...options.headers}
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith("/auth/")) onUnauthorized?.();
     const err = new Error(typeof result.detail === "string" ? result.detail : "The workspace could not complete this request.");
     err.status = response.status;
     err.data = result;

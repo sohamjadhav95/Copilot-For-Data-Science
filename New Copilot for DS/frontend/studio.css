@@ -325,8 +325,14 @@
 #context-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ref-select{height:22px;max-width:130px;padding:0 6px;border-radius:999px;border:1px solid var(--border);background:var(--bg-surface);color:var(--sec);font-size:11px;cursor:pointer;outline:none;flex-shrink:0}
 .ref-select.active{border-color:var(--accent);background:var(--bg-active);color:var(--accent);font-weight:500}
-.session-option{align-items:flex-start}
+.session-option{align-items:flex-start;flex:1;min-width:0}
 .session-option svg{margin-top:2px}
+.session-row{display:flex;align-items:center;gap:4px}
+.session-row-actions{display:flex;align-items:center;gap:2px;opacity:.65;flex-shrink:0}
+.session-row:hover .session-row-actions,.session-row:focus-within .session-row-actions{opacity:1}
+.session-row-btn{width:22px;height:22px;border:none;border-radius:5px;background:transparent;color:var(--muted);cursor:pointer;font-size:12px;line-height:1;display:inline-flex;align-items:center;justify-content:center}
+.session-row-btn:hover{background:var(--bg-hover);color:var(--text)}
+.session-row-btn.danger:hover{background:var(--neg-bg);color:var(--neg)}
 .session-opt-body{display:flex;flex-direction:column;min-width:0;gap:1px}
 .session-opt-title{font-size:12px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .session-opt-meta{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

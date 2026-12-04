@@ -3,9 +3,25 @@ from __future__ import annotations
 
 import base64
 import sqlite3
+import threading
 from typing import Any
 
 import httpx
+
+_POOL_LOCK = threading.Lock()
+_SHARED_CLIENT: httpx.Client | None = None
+
+
+def shared_client() -> httpx.Client:
+    """Return a shared keep-alive httpx.Client pool for Turso HTTP calls."""
+    global _SHARED_CLIENT
+    with _POOL_LOCK:
+        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+            _SHARED_CLIENT = httpx.Client(
+                timeout=30.0,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+        return _SHARED_CLIENT
 
 
 def normalize_url(raw_url: str) -> str:
@@ -99,19 +115,28 @@ class _Cursor:
 class TursoConnection:
     """Minimal sqlite3-compatible connection speaking Turso Hrana HTTP /v2/pipeline."""
 
-    def __init__(self, url: str, auth_token: str = "", timeout: float = 30.0):
+    def __init__(self, url: str, auth_token: str = "", timeout: float = 30.0, client: httpx.Client | None = None):
         self._base_url = normalize_url(url)
         self._token = auth_token
         self._baton: str | None = None
         self._in_tx = False
-        self._client = httpx.Client(timeout=timeout)
+        self._owns_client = client is None
+        self._client = client if client is not None else httpx.Client(timeout=timeout)
 
     def _pipeline(self, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
         headers = {"Content-Type": "application/json"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         payload = {"baton": self._baton, "requests": requests}
-        resp = self._client.post(f"{self._base_url}/v2/pipeline", headers=headers, json=payload)
+        can_retry = self._baton is None and not self._in_tx
+        for attempt in range(2):
+            try:
+                resp = self._client.post(f"{self._base_url}/v2/pipeline", headers=headers, json=payload)
+                break
+            except httpx.TransportError:
+                if attempt == 0 and can_retry:
+                    continue
+                raise
         resp.raise_for_status()
         data = resp.json()
         self._baton = data.get("baton")
@@ -173,4 +198,5 @@ class TursoConnection:
                     pass
                 self._baton = None
         finally:
-            self._client.close()
+            if self._owns_client:
+                self._client.close()

@@ -267,7 +267,35 @@ export function openAdmin(container, {onConfigChanged} = {}) {
           renderTab();
         } catch (err) { setStatus(err.message, true); }
       };
-      actions.append(actBtn, quotaBtn, suspBtn, outBtn, roleBtn);
+      const pwBtn = el("button", "Reset PW", "btn btn-subtle");
+      pwBtn.onclick = () => {
+        const box = el("form", undefined, "admin-inline-edit");
+        box.append(el("span", `Set temporary password for ${u.email} (min 8 chars):`));
+        const inp = el("input");
+        inp.type = "password";
+        inp.required = true;
+        inp.minLength = 8;
+        inp.maxLength = 128;
+        inp.placeholder = "New password";
+        const save = el("button", "Save PW", "btn btn-primary");
+        save.type = "submit";
+        const cancel = el("button", "Cancel", "btn btn-subtle");
+        cancel.type = "button";
+        cancel.onclick = () => { inlineEditor = null; renderTab(); };
+        box.onsubmit = async ev => {
+          ev.preventDefault();
+          try {
+            await apiPatch(`/admin/users/${u.id}`, {new_password: inp.value});
+            inlineEditor = null;
+            setStatus(`Password reset and sessions revoked for ${u.email}.`);
+            renderTab();
+          } catch (err) { setStatus(err.message, true); }
+        };
+        box.append(inp, save, cancel);
+        inlineEditor = box;
+        renderTab();
+      };
+      actions.append(actBtn, quotaBtn, suspBtn, outBtn, roleBtn, pwBtn);
       if (!u.email_verified) {
         const verBtn = el("button", "Verify", "btn btn-subtle");
         verBtn.onclick = async () => {
@@ -448,7 +476,16 @@ export function openAdmin(container, {onConfigChanged} = {}) {
         } catch (err) { setStatus(err.message, true); }
       };
       const delBtn = el("button", "Delete", "btn btn-subtle");
+      delBtn.dataset.confirm = "";
       delBtn.onclick = async () => {
+        if (!delBtn.dataset.confirm) {
+          delBtn.dataset.confirm = "1";
+          delBtn.textContent = "Confirm delete?";
+          setTimeout(() => {
+            if (delBtn.isConnected) { delBtn.dataset.confirm = ""; delBtn.textContent = "Delete"; }
+          }, 4000);
+          return;
+        }
         try {
           await request(`/admin/keys/${k.id}`, {method: "DELETE"});
           if (onConfigChanged) await onConfigChanged();
