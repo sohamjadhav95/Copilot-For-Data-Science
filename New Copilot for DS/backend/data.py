@@ -159,41 +159,104 @@ class Calculation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation: Literal["count", "sum", "mean", "min", "max", "median"]
     column: str | None = None
-    group_by: str | None = None
+    group_by: str | list[str] | None = None
     filter_column: str | None = None
     equals: str | int | float | bool | None = None
-    limit: int = Field(default=40, ge=1, le=100)
+    limit: int = Field(default=40, ge=1, le=200)
+
+
+def _resolve_column(name: str, columns: list[str]) -> str | None:
+    """Resolve an exact, case-insensitive, or separator-normalized column name."""
+    if name in columns:
+        return name
+    needle = name.strip().casefold()
+    if not needle:
+        return None
+    ci_matches = [c for c in columns if c.strip().casefold() == needle]
+    if len(ci_matches) == 1:
+        return ci_matches[0]
+    norm_needle = re.sub(r"[\s\-_]+", "", needle)
+    if norm_needle:
+        norm_matches = [c for c in columns if re.sub(r"[\s\-_]+", "", c.casefold()) == norm_needle]
+        if len(norm_matches) == 1:
+            return norm_matches[0]
+    return None
+
+
+def _normalize_group_by(raw: str | list[str] | None, columns: list[str]) -> list[str]:
+    if raw is None:
+        return []
+    candidates: list[str] = []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        direct = _resolve_column(text, columns)
+        if direct is not None:
+            return [direct]
+        if "," in text:
+            candidates = [part.strip() for part in text.split(",") if part.strip()]
+        else:
+            raise DataError(f"Unknown column '{text}'. Available columns: {', '.join(columns)}.")
+    else:
+        candidates = [str(item).strip() for item in raw if str(item).strip()]
+    if len(candidates) > 3:
+        raise DataError("Group by at most 3 columns.")
+    resolved: list[str] = []
+    for item in candidates:
+        match = _resolve_column(item, columns)
+        if match is None:
+            raise DataError(f"Unknown column '{item}'. Available columns: {', '.join(columns)}.")
+        if match not in resolved:
+            resolved.append(match)
+    return resolved
 
 
 def calculate(columns, rows, query: Calculation):
-    for name in (query.column, query.group_by, query.filter_column):
-        if name is not None and name not in columns:
-            raise DataError(f"Unknown column '{name}'.")
+    col_name = None
+    if query.column is not None and query.column.strip():
+        col_name = _resolve_column(query.column, columns)
+        if col_name is None:
+            raise DataError(f"Unknown column '{query.column}'. Available columns: {', '.join(columns)}.")
+    filter_col = None
+    if query.filter_column is not None and query.filter_column.strip():
+        filter_col = _resolve_column(query.filter_column, columns)
+        if filter_col is None:
+            raise DataError(f"Unknown column '{query.filter_column}'. Available columns: {', '.join(columns)}.")
+    group_cols = _normalize_group_by(query.group_by, columns)
+
     df = pd.DataFrame(rows, columns=columns)
-    if query.filter_column is not None:
-        field = df[query.filter_column]
+    if filter_col is not None:
+        field = df[filter_col]
         df = df[field.isna() if query.equals is None else field.eq(query.equals)]
     if query.operation != "count":
-        if query.column is None:
+        if col_name is None:
             raise DataError("Choose a numeric column for this calculation.")
-        series = df[query.column].dropna()
+        series = df[col_name].dropna()
         if not all(type(v) in (int, float) for v in series.tolist()):
-            raise DataError(f"'{query.column}' contains nonnumeric values.")
+            raise DataError(f"'{col_name}' contains nonnumeric values.")
     def aggregate(frame):
         if query.operation == "count":
             return len(frame)
-        series = pd.to_numeric(frame[query.column]).dropna().astype(float)
+        series = pd.to_numeric(frame[col_name]).dropna().astype(float)
         if series.empty:
             return None
         value = float(getattr(series, query.operation)())
         if not math.isfinite(value):
             raise DataError("The calculation exceeds numeric precision.")
         return value
-    if query.group_by is None:
+    if not group_cols:
         return {"value": aggregate(df), "matched_rows": len(df)}
-    groups = df.groupby(query.group_by, sort=False, dropna=False)
-    values = [{"group": None if pd.isna(k) else k, "value": aggregate(g)} for k, g in groups]
-    return {"groups": values[:query.limit], "group_count": len(values), "matched_rows": len(df)}
+    if len(group_cols) == 1:
+        groups = df.groupby(group_cols[0], sort=False, dropna=False)
+        values = [{"group": None if pd.isna(k) else k, "value": aggregate(g)} for k, g in groups]
+        return {"groups": values[:query.limit], "group_count": len(values), "matched_rows": len(df)}
+    groups = df.groupby(group_cols, sort=False, dropna=False)
+    values = [
+        {"group": {c: (None if pd.isna(v) else v) for c, v in zip(group_cols, k)}, "value": aggregate(g)}
+        for k, g in groups
+    ]
+    return {"groups": values[:query.limit], "group_by": group_cols, "group_count": len(values), "matched_rows": len(df)}
 
 
 def page(columns, rows, search, sort, descending, offset, limit):

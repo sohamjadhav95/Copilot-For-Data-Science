@@ -135,7 +135,13 @@ def execute(plan, dataset, baseline=None):
                 if len(json.dumps(result.for_page(), ensure_ascii=False, separators=(",", ":")).encode()) > 18000:
                     raise ValueError("Aggregate the tables further so the full design handoff fits in 18 KB.")
             except sqlite3.Error as exc:
-                raise ValueError(f"Query {query.name}: {exc}") from exc
+                msg = str(exc)
+                if "no such column" in msg.lower():
+                    msg += (
+                        f" (Available columns in table data: {', '.join(columns)}. "
+                        "Use single quotes '...' for string literals and only reference columns exposed by a CTE/subquery.)"
+                    )
+                raise ValueError(f"Query {query.name}: {msg}") from exc
 
     if baseline and dataset.get("version", 1) > baseline.get("version", 1):
         b_cols = json.loads(baseline["columns_json"])

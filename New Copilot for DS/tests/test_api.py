@@ -86,6 +86,26 @@ class WorkspaceAPI(unittest.TestCase):
         with self.assertRaises(data.DataError):
             data.calculate(cols,rows,data.Calculation(operation="mean",column="Region"))
 
+    def test_multicolumn_and_fuzzy_calculations(self):
+        cols, rows = data.parse_file(
+            "orders.csv",
+            b"Country,Payment_Method,Revenue\nIndia,UPI,100\nIndia,Card,50\nIndia,UPI,25\nUSA,Card,200\n",
+        )
+        multi = data.calculate(cols, rows, data.Calculation(operation="sum", column="revenue", group_by=["country", "payment method"]))
+        self.assertEqual(multi["group_by"], ["Country", "Payment_Method"])
+        self.assertEqual(
+            multi["groups"],
+            [
+                {"group": {"Country": "India", "Payment_Method": "UPI"}, "value": 125.0},
+                {"group": {"Country": "India", "Payment_Method": "Card"}, "value": 50.0},
+                {"group": {"Country": "USA", "Payment_Method": "Card"}, "value": 200.0},
+            ],
+        )
+        csv_group = data.calculate(cols, rows, data.Calculation(operation="count", group_by="Country, Payment_Method"))
+        self.assertEqual(csv_group["groups"][0]["value"], 2)
+        with self.assertRaisesRegex(data.DataError, "Available columns"):
+            data.calculate(cols, rows, data.Calculation(operation="sum", column="Nonexistent"))
+
 
 if __name__ == "__main__":
     unittest.main()
