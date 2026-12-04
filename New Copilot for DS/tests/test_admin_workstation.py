@@ -268,6 +268,47 @@ class AdminWorkstationTests(unittest.TestCase):
             self.assertIn(auth.COOKIE_NAME, ok_code.cookies)
             self.assertGreaterEqual(len(new_user.get("/api/sessions").json()), 2)
 
+    def test_brevo_http_mailer_and_admin_test_endpoint(self):
+        admin = self._client()
+        admin.post("/api/auth/register", json={"email": "mail.sohamjadhav@gmail.com", "password": "password123"})
+
+        saved = admin.post(
+            "/api/admin/email",
+            json={
+                "brevo_api_key": "xkeysib-test-secret-4321",
+                "email_from": "mail.sohamjadhav@gmail.com",
+                "require_verification": True,
+            },
+        )
+        self.assertEqual(saved.status_code, 200)
+        body = saved.json()
+        self.assertTrue(body["configured"])
+        self.assertTrue(body["verification_enabled"])
+        self.assertEqual(body["brevo_hint"], "••••4321")
+        self.assertNotIn("xkeysib-test-secret-4321", json.dumps(body))
+
+        with storage.connect() as db:
+            stored = db.execute("SELECT value FROM app_settings WHERE key='brevo_api_key'").fetchone()["value"]
+        self.assertTrue(stored.startswith("enc1$"))
+
+        captured = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            captured.append((url, headers, json))
+            r = MagicMock()
+            r.is_success = True
+            r.status_code = 201
+            return r
+
+        with patch("backend.mailer.httpx.post", side_effect=fake_post):
+            res = admin.post("/api/admin/email/test").json()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["to"], "mail.sohamjadhav@gmail.com")
+        self.assertEqual(captured[0][0], "https://api.brevo.com/v3/smtp/email")
+        self.assertEqual(captured[0][1]["api-key"], "xkeysib-test-secret-4321")
+        self.assertEqual(captured[0][2]["sender"]["email"], "mail.sohamjadhav@gmail.com")
+        self.assertEqual(captured[0][2]["to"], [{"email": "mail.sohamjadhav@gmail.com"}])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -526,28 +526,42 @@ export function openAdmin(container, {onConfigChanged} = {}) {
     };
 
     const mailCard = el("form", undefined, "admin-card admin-form-grid");
-    mailCard.append(el("h3", "Email OTP Verification (Gmail SMTP / Resend)"));
-    mailCard.append(el("p", emailData.verification_enabled ? "Email verification is ACTIVE on sign-up." : "Email verification is OFF (users can sign in immediately).", "admin-sub"));
+    mailCard.append(el("h3", "Email OTP Verification"));
+    mailCard.append(el("p", (emailData.verification_enabled ? "Status: ACTIVE on sign-up. " : "Status: OFF (users sign in immediately). ") + "Render Free blocks outbound SMTP (ports 465/587), so use Brevo (free 300/day HTTPS API) or Resend.", "admin-sub"));
     const mGrid = el("div", undefined, "admin-grid-inputs");
-    const eHost = el("input"); eHost.placeholder = "SMTP Host (smtp.gmail.com)"; eHost.value = emailData.smtp_host || "";
-    const ePort = el("input"); ePort.type = "number"; ePort.placeholder = "Port (587)"; ePort.value = emailData.smtp_port || 587;
-    const eUser = el("input"); eUser.placeholder = "SMTP User / Gmail"; eUser.value = emailData.smtp_user || "";
-    const ePass = el("input"); ePass.type = "password"; ePass.placeholder = emailData.smtp_pass_hint ? `Keep (${emailData.smtp_pass_hint})` : "Gmail App Password";
+    const eBrevo = el("input"); eBrevo.type = "password"; eBrevo.placeholder = emailData.brevo_hint ? `Brevo (${emailData.brevo_hint})` : "Brevo API Key (Recommended)";
     const eResend = el("input"); eResend.type = "password"; eResend.placeholder = emailData.resend_hint ? `Resend (${emailData.resend_hint})` : "Or Resend API Key";
-    const eFrom = el("input"); eFrom.placeholder = "From Address"; eFrom.value = emailData.email_from || "";
-    mGrid.append(eHost, ePort, eUser, ePass, eResend, eFrom);
+    const eFrom = el("input"); eFrom.placeholder = "From Address (mail.sohamjadhav@gmail.com)"; eFrom.value = emailData.email_from || "";
+    const eHost = el("input"); eHost.placeholder = "Optional SMTP Host"; eHost.value = emailData.smtp_host || "";
+    const ePort = el("input"); ePort.type = "number"; ePort.placeholder = "SMTP Port (587)"; ePort.value = emailData.smtp_port || 587;
+    const eUser = el("input"); eUser.placeholder = "Optional SMTP User"; eUser.value = emailData.smtp_user || "";
+    const ePass = el("input"); ePass.type = "password"; ePass.placeholder = emailData.smtp_pass_hint ? `SMTP (${emailData.smtp_pass_hint})` : "Optional SMTP Password";
+    mGrid.append(eBrevo, eResend, eFrom, eHost, ePort, eUser, ePass);
     const reqLbl = el("label", undefined, "admin-check");
     const reqChk = document.createElement("input");
     reqChk.type = "checkbox";
     reqChk.checked = Boolean(emailData.verification_enabled);
     reqLbl.append(reqChk, document.createTextNode(" Require 6-digit email verification for new accounts"));
+    const mActions = el("div", undefined, "admin-actions");
     const mBtn = el("button", "Save Email Settings", "btn btn-primary");
     mBtn.type = "submit";
-    mailCard.append(mGrid, reqLbl, mBtn);
+    const mTest = el("button", "Send Test Email", "btn btn-subtle");
+    mTest.type = "button";
+    mTest.onclick = async () => {
+      mTest.disabled = true;
+      try {
+        const res = await post("/admin/email/test", {});
+        setStatus(res.ok ? `Sent test verification email to ${res.to}.` : `Test email failed: ${res.detail}`, !res.ok);
+      } catch (err) { setStatus(err.message, true); }
+      finally { mTest.disabled = false; }
+    };
+    mActions.append(mBtn, mTest);
+    mailCard.append(mGrid, reqLbl, mActions);
     mailCard.onsubmit = async ev => {
       ev.preventDefault();
       try {
         await post("/admin/email", {
+          brevo_api_key: eBrevo.value.trim() || null,
           smtp_host: eHost.value.trim(),
           smtp_port: Number(ePort.value || 587),
           smtp_user: eUser.value.trim(),

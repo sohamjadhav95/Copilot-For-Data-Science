@@ -45,7 +45,8 @@ Optional overrides:
 4. Click **Deploy Web Service**. Once live, open `https://<your-service>.onrender.com` and create your admin account (`mail.sohamjadhav@gmail.com` is configured as `ADMIN_EMAIL`).
 5. **Admin Workstation (Users, Usage, Multi-Key Rotation, Quotas, & Email OTP):**
    - Sign in as Admin -> click **Admin** in the top bar.
-   - Monitor user activity, token usage, storage, suspend/activate accounts, set custom per-user quotas, rotate provider keys with automatic `429` failover, and optionally enable **Email Verification (OTP)** using a **Gmail App Password** (`smtp.gmail.com:587`) or a free **Resend** API key right from **Providers & Keys -> Email Verification**.
+   - Monitor user activity, token usage, storage, suspend/activate accounts, set custom per-user quotas, rotate provider keys with automatic `429` failover, and enable **Email Verification (OTP)** under **Providers & Keys -> Email OTP Verification**.
+   - *(Important: Render Free blocks outbound SMTP ports 465/587, so paste a free **Brevo API key** (`300 emails/day`, works with `mail.sohamjadhav@gmail.com`) or **Resend** API key, click **Send Test Email**, then check **Require 6-digit email verification**.)*
 
 ---
 

@@ -8,6 +8,7 @@ import time
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 import httpx
 from pydantic import BaseModel, Field
@@ -491,6 +492,7 @@ def set_limits(body: LimitsInput, admin: dict = Depends(auth.require_admin)):
 
 
 class EmailSettingsInput(BaseModel):
+    brevo_api_key: str | None = Field(default=None, max_length=240)
     smtp_host: str = Field(default="", max_length=160)
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_user: str = Field(default="", max_length=160)
@@ -505,6 +507,7 @@ def _email_payload() -> dict:
     return {
         "configured": mailer.is_configured(cfg),
         "verification_enabled": mailer.verification_enabled(),
+        "brevo_hint": _mask_key(cfg["brevo_api_key"]),
         "smtp_host": cfg["smtp_host"],
         "smtp_port": cfg["smtp_port"],
         "smtp_user": cfg["smtp_user"],
@@ -528,6 +531,8 @@ def set_email_settings(body: EmailSettingsInput, admin: dict = Depends(auth.requ
         "email_from": body.email_from.strip() or None,
         "email_verify_required": "1" if body.require_verification else "0",
     }
+    if body.brevo_api_key is not None and body.brevo_api_key.strip():
+        updates["brevo_api_key"] = auth.encrypt_secret(body.brevo_api_key.strip())
     if body.smtp_pass is not None and body.smtp_pass.strip():
         updates["smtp_pass"] = auth.encrypt_secret(body.smtp_pass.strip())
     if body.resend_api_key is not None and body.resend_api_key.strip():
@@ -535,6 +540,15 @@ def set_email_settings(body: EmailSettingsInput, admin: dict = Depends(auth.requ
     storage.set_settings(updates)
     if body.require_verification and not mailer.is_configured():
         storage.set_settings({"email_verify_required": "0"})
-        raise HTTPException(422, "Configure SMTP (or Resend API key) before requiring email verification.")
+        raise HTTPException(422, "Add a Brevo or Resend API key (or SMTP settings) before requiring email verification.")
     storage.log_event(admin["id"], "admin_email_update", detail=f"verify={'on' if body.require_verification else 'off'}")
     return _email_payload()
+
+
+@router.post("/email/test")
+async def test_email_delivery(admin: dict = Depends(auth.require_admin)):
+    try:
+        await run_in_threadpool(mailer.send_verification_code, admin["email"], "123456")
+        return {"ok": True, "to": admin["email"]}
+    except Exception as exc:
+        return {"ok": False, "detail": str(exc)[:180]}
