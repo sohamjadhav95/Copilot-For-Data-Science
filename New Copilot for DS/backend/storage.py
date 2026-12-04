@@ -94,12 +94,62 @@ def init():
                 value TEXT NOT NULL,
                 updated TEXT DEFAULT CURRENT_TIMESTAMP
             )""",
+            """CREATE TABLE IF NOT EXISTS activity_events(
+                id INTEGER PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                session_id TEXT,
+                event_type TEXT NOT NULL,
+                model TEXT,
+                key_id TEXT,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'ok',
+                detail TEXT,
+                created TEXT DEFAULT CURRENT_TIMESTAMP
+            )""",
+            "CREATE INDEX IF NOT EXISTS activity_created ON activity_events(created)",
+            "CREATE INDEX IF NOT EXISTS activity_user ON activity_events(user_id,id)",
+            """CREATE TABLE IF NOT EXISTS llm_keys(
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                model TEXT NOT NULL,
+                api_key_enc TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 100,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                requests_count INTEGER NOT NULL DEFAULT 0,
+                tokens_total INTEGER NOT NULL DEFAULT 0,
+                last_used TEXT,
+                last_error TEXT,
+                created TEXT DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE IF NOT EXISTS email_verifications(
+                email TEXT PRIMARY KEY,
+                code_hash TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER NOT NULL,
+                sent_at INTEGER NOT NULL
+            )""",
         ]
         for stmt in ddl:
             db.execute(stmt)
         if not remote and getattr(db, "in_transaction", False):
             db.commit()
         db.execute("begin immediate")
+        user_cols = {r["name"] for r in db.execute("pragma table_info(users)")}
+        if "role" not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+        if "status" not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+        if "token_version" not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+        if "rate_limit_day" not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN rate_limit_day INTEGER")
+        if "last_seen" not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN last_seen TEXT")
+        if "email_verified" not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1")
         if "user_id" not in {r["name"] for r in db.execute("pragma table_info(sessions)")}:
             db.execute("ALTER TABLE sessions ADD COLUMN user_id TEXT NOT NULL DEFAULT 'local'")
         db.execute("CREATE INDEX IF NOT EXISTS session_user ON sessions(user_id)")
@@ -122,6 +172,7 @@ def init():
         db.execute("CREATE INDEX IF NOT EXISTS proposal_dataset ON proposals(dataset_id)")
         # A stopped browser can leave an uncommitted preview.
         db.execute("delete from revisions where state in ('pending','retry') and created < datetime('now','-1 day')")
+        db.execute("delete from activity_events where created < datetime('now','-90 day')")
 
 
 def add_data(db, sid, name, raw, columns, rows, stats):
@@ -212,12 +263,14 @@ def _db_ready() -> bool:
     return (directory / "workspace.sqlite3").exists()
 
 
-def get_settings(keys: tuple[str, ...] = ("llm_base_url", "llm_model", "llm_api_key")) -> dict[str, str]:
+def get_settings(keys: tuple[str, ...] | None = ("llm_base_url", "llm_model", "llm_api_key")) -> dict[str, str]:
     if not _db_ready():
         return {}
     try:
         with connect() as db:
             rows = db.execute("select key, value from app_settings").fetchall()
+        if keys is None:
+            return {r["key"]: r["value"] for r in rows}
         return {r["key"]: r["value"] for r in rows if r["key"] in keys}
     except Exception:
         return {}
@@ -235,3 +288,78 @@ def set_settings(values: dict[str, str | None]) -> None:
                     "on conflict(key) do update set value=excluded.value, updated=CURRENT_TIMESTAMP",
                     (key, value),
                 )
+
+
+def log_event(
+    user_id: str,
+    event_type: str,
+    session_id: str | None = None,
+    model: str | None = None,
+    key_id: str | None = None,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    latency_ms: int = 0,
+    status: str = "ok",
+    detail: str | None = None,
+    db=None,
+) -> None:
+    if not _db_ready():
+        return
+    note = detail[:200] if detail else None
+    params = (
+        user_id,
+        session_id,
+        event_type,
+        model,
+        key_id,
+        int(prompt_tokens or 0),
+        int(completion_tokens or 0),
+        int(latency_ms or 0),
+        status,
+        note,
+    )
+    sql = """insert into activity_events
+             (user_id, session_id, event_type, model, key_id, prompt_tokens, completion_tokens, latency_ms, status, detail)
+             values(?,?,?,?,?,?,?,?,?,?)"""
+    try:
+        if db is not None:
+            db.execute(sql, params)
+            if user_id and user_id != LOCAL_USER_ID:
+                db.execute("update users set last_seen=CURRENT_TIMESTAMP where id=?", (user_id,))
+            return
+        with connect() as conn:
+            conn.execute(sql, params)
+            if user_id and user_id != LOCAL_USER_ID:
+                conn.execute("update users set last_seen=CURRENT_TIMESTAMP where id=?", (user_id,))
+    except Exception:
+        pass
+
+
+def list_active_llm_keys() -> list[dict]:
+    if not _db_ready():
+        return []
+    try:
+        with connect() as db:
+            rows = db.execute("select * from llm_keys where enabled=1 order by priority asc, created asc").fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+
+
+def record_key_usage(key_id: str | None, tokens: int = 0, error: str | None = None) -> None:
+    if not key_id or not _db_ready():
+        return
+    try:
+        err_msg = error[:240] if error else None
+        with connect() as db:
+            db.execute(
+                """update llm_keys
+                   set requests_count = requests_count + 1,
+                       tokens_total = tokens_total + ?,
+                       last_used = CURRENT_TIMESTAMP,
+                       last_error = ?
+                   where id = ?""",
+                (max(0, int(tokens or 0)), err_msg, key_id),
+            )
+    except Exception:
+        pass

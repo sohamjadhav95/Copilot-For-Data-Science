@@ -30,6 +30,7 @@
 
       <div class="topbar-right">
         <span id="account-email" class="account-pill" hidden></span>
+        <button id="admin-toggle" class="btn btn-subtle" hidden>Admin</button>
         <button id="sign-out" class="btn btn-subtle" hidden>Sign out</button>
         <button id="theme" class="btn icon-only" title="Toggle Light / Obsidian Dark" aria-label="Toggle Theme">
           <i data-icon="moon" class="ref-style-1"></i>
@@ -135,6 +136,7 @@
         <footer id="output-foot" class="history-actions"></footer><button id="update-output" class="btn btn-subtle" hidden></button></div>
       </aside>
     </div>
+    <section id="admin-view" class="admin-workstation" hidden aria-label="Admin workstation"></section>
   </div>
 
   <div id="notice" class="toast" hidden="" role="status"></div>
@@ -173,6 +175,19 @@
       </label>
       <p id="auth-error" class="auth-error" role="alert" hidden></p>
       <button id="auth-submit" type="submit" class="btn btn-primary auth-submit">Sign in</button>
+    </form>
+    <form id="verify-form" class="auth-form" hidden>
+      <p id="verify-hint" class="auth-hint"></p>
+      <label class="auth-field">
+        <span>6-digit verification code</span>
+        <input id="verify-code" type="text" inputmode="numeric" pattern="[0-9]{6}" required minlength="6" maxlength="6" autocomplete="one-time-code" placeholder="123456">
+      </label>
+      <p id="verify-error" class="auth-error" role="alert" hidden></p>
+      <button id="verify-submit" type="submit" class="btn btn-primary auth-submit">Verify email</button>
+      <div class="auth-verify-actions">
+        <button id="verify-resend" type="button" class="btn btn-subtle">Resend code</button>
+        <button id="verify-back" type="button" class="btn">Back to sign in</button>
+      </div>
     </form>
   </div>
 </section>

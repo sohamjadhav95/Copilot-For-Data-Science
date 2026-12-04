@@ -6,6 +6,7 @@ export async function request(path, options = {}) {
   if (!response.ok) {
     const err = new Error(typeof result.detail === "string" ? result.detail : "The workspace could not complete this request.");
     err.status = response.status;
+    err.data = result;
     throw err;
   }
   return result;

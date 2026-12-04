@@ -22,7 +22,7 @@ SESSION_TTL_SECONDS = 14 * 24 * 3600
 _FALLBACK_SECRET = secrets.token_bytes(32)
 _WARNED_SECRET = False
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-LOCAL_USER = {"id": storage.LOCAL_USER_ID, "email": "local@localhost", "name": "Local"}
+LOCAL_USER = {"id": storage.LOCAL_USER_ID, "email": "local@localhost", "name": "Local", "role": "admin", "status": "active", "token_version": 1, "rate_limit_day": None}
 
 
 def auth_required() -> bool:
@@ -95,14 +95,14 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
-def sign_token(user_id: str) -> str:
-    payload = json.dumps({"uid": user_id, "exp": int(time.time()) + SESSION_TTL_SECONDS}, separators=(",", ":")).encode("utf-8")
+def sign_token(user_id: str, token_version: int = 1) -> str:
+    payload = json.dumps({"uid": user_id, "tv": int(token_version), "exp": int(time.time()) + SESSION_TTL_SECONDS}, separators=(",", ":")).encode("utf-8")
     body = _b64u_encode(payload)
     sig = hmac.new(session_secret(), body.encode("ascii"), hashlib.sha256).digest()
     return f"{body}.{_b64u_encode(sig)}"
 
 
-def verify_token(token: str) -> str | None:
+def verify_token_info(token: str) -> tuple[str, int] | None:
     if not token or "." not in token:
         return None
     body, sig_s = token.split(".", 1)
@@ -120,9 +120,15 @@ def verify_token(token: str) -> str | None:
         if int(data.get("exp", 0)) <= time.time():
             return None
         uid = data.get("uid")
-        return uid if isinstance(uid, str) and uid else None
+        tv = int(data.get("tv", 1))
+        return (uid, tv) if isinstance(uid, str) and uid else None
     except Exception:
         return None
+
+
+def verify_token(token: str) -> str | None:
+    info = verify_token_info(token)
+    return info[0] if info else None
 
 
 def normalize_email(email: str) -> str:
@@ -137,12 +143,12 @@ def validate_password(password: str) -> None:
         raise HTTPException(422, "Password must be between 8 and 128 characters.")
 
 
-def set_session_cookie(response: Response, request: Request, user_id: str) -> None:
+def set_session_cookie(response: Response, request: Request, user_id: str, token_version: int = 1) -> None:
     samesite = cookie_samesite()
     secure = True if samesite == "none" else cookie_secure(request)
     response.set_cookie(
         key=COOKIE_NAME,
-        value=sign_token(user_id),
+        value=sign_token(user_id, token_version=token_version),
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
         secure=secure,
@@ -167,12 +173,15 @@ def optional_user(request: Request) -> dict | None:
     if not auth_required():
         return dict(LOCAL_USER)
     token = request.cookies.get(COOKIE_NAME)
-    uid = verify_token(token) if token else None
-    if not uid:
+    info = verify_token_info(token) if token else None
+    if not info:
         return None
+    uid, tv = info
     with storage.connect() as db:
-        row = db.execute("SELECT id, email, name FROM users WHERE id=?", (uid,)).fetchone()
-    return dict(row) if row else None
+        row = db.execute("SELECT id, email, name, role, status, token_version, rate_limit_day FROM users WHERE id=?", (uid,)).fetchone()
+    if not row or row["status"] != "active" or int(row["token_version"] or 1) != tv:
+        return None
+    return dict(row)
 
 
 def current_user(request: Request) -> dict:
@@ -239,7 +248,11 @@ def is_admin(user: dict | None) -> bool:
     if raw:
         allowed = {e.strip().lower() for e in raw.split(",") if e.strip()}
         return user.get("email", "").lower() in allowed
+    if user.get("role") == "admin":
+        return True
     with storage.connect() as db:
+        if db.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
+            return False
         first = db.execute("SELECT id FROM users ORDER BY rowid ASC LIMIT 1").fetchone()
     return bool(first and first["id"] == user.get("id"))
 
@@ -260,18 +273,23 @@ class RateLimiter:
     def _limits(self) -> tuple[int, int]:
         default_min = "6" if auth_required() else "0"
         default_day = "60" if auth_required() else "0"
+        db_cfg = storage.get_settings(("rate_limit_per_min", "rate_limit_per_day"))
+        raw_min = db_cfg.get("rate_limit_per_min") or os.getenv("RATE_LIMIT_PER_MIN", default_min)
+        raw_day = db_cfg.get("rate_limit_per_day") or os.getenv("RATE_LIMIT_PER_DAY", default_day)
         try:
-            per_min = int(os.getenv("RATE_LIMIT_PER_MIN", default_min))
+            per_min = int(raw_min)
         except ValueError:
             per_min = int(default_min)
         try:
-            per_day = int(os.getenv("RATE_LIMIT_PER_DAY", default_day))
+            per_day = int(raw_day)
         except ValueError:
             per_day = int(default_day)
         return max(0, per_min), max(0, per_day)
 
-    def check(self, user_id: str) -> None:
+    def check(self, user_id: str, user_daily_limit: int | None = None) -> None:
         per_min, per_day = self._limits()
+        if user_daily_limit is not None:
+            per_day = max(0, int(user_daily_limit))
         if per_min == 0 and per_day == 0:
             return
         now = time.monotonic()

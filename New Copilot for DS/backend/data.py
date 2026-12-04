@@ -22,7 +22,9 @@ MAX_CELL = 16_384
 
 
 def max_bytes() -> int:
-    raw = os.getenv("MAX_UPLOAD_MB", "").strip()
+    from . import storage
+
+    raw = (storage.get_settings(("max_upload_mb",)).get("max_upload_mb") or os.getenv("MAX_UPLOAD_MB", "")).strip()
     if not raw:
         return MAX_BYTES
     try:

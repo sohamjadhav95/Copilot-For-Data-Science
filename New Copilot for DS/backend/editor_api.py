@@ -129,4 +129,5 @@ def apply(sid:str,pid:str, user:dict=Depends(auth.current_user)):
         sheet = edits.replay(storage.snapshot(db,current),json.loads(p["patch"]))
         vid = storage.save_version(db,p,current,sheet,p["patch"])
         db.execute("update proposals set state='applied',saved_version=?,patch=null where id=?",(vid,pid))
-        return {"state":"applied","revision":vid}
+    storage.log_event(user["id"], "dataset_edit_applied", session_id=sid, detail=p["title"])
+    return {"state":"applied","revision":vid}

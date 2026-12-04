@@ -1,9 +1,13 @@
 """HTTP routes for the Copilot for DS workspace (local single-user or hosted multi-user)."""
-import json
 import csv
+import hashlib
+import hmac
 import io
+import json
 import os
+import secrets
 import sqlite3
+import time
 from urllib.parse import quote
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
@@ -18,7 +22,7 @@ import mistune
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agent, auth, data, editor_api, edits, frames, memory, sample, storage, trading_sample
+from . import admin_api, agent, auth, data, editor_api, edits, frames, mailer, memory, sample, storage, trading_sample
 
 load_dotenv(storage.ROOT / ".env")
 markdown = mistune.create_markdown(escape=True, plugins=["table", "strikethrough"])
@@ -59,6 +63,7 @@ async def lifespan(_app):
 app = FastAPI(title="Copilot for DS", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts())
 app.include_router(editor_api.router)
+app.include_router(admin_api.router)
 
 
 @app.middleware("http")
@@ -98,6 +103,15 @@ class AuthRegisterInput(BaseModel):
 class AuthLoginInput(BaseModel):
     email: str = Field(min_length=3, max_length=254)
     password: str = Field(min_length=1, max_length=128)
+
+
+class VerifyEmailInput(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    code: str = Field(min_length=6, max_length=12)
+
+
+class ResendCodeInput(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
 
 
 class AdminLLMInput(BaseModel):
@@ -146,6 +160,25 @@ def auth_me(request: Request):
     return {"auth_required": auth.auth_required(), "user": user, "is_admin": auth.is_admin(user)}
 
 
+def _otp_hash(email: str, code: str) -> str:
+    return hashlib.sha256(f"{email}:{code}".encode("utf-8")).hexdigest()
+
+
+def _issue_otp(email: str) -> str:
+    code = f"{secrets.randbelow(1000000):06d}"
+    now = int(time.time())
+    with storage.connect() as db:
+        db.execute("begin immediate")
+        db.execute(
+            """insert into email_verifications(email, code_hash, attempts, expires_at, sent_at)
+               values(?,?,0,?,?)
+               on conflict(email) do update set code_hash=excluded.code_hash, attempts=0,
+               expires_at=excluded.expires_at, sent_at=excluded.sent_at""",
+            (email, _otp_hash(email, code), now + 600, now),
+        )
+    return code
+
+
 @app.post("/api/auth/register", status_code=201)
 async def auth_register(body: AuthRegisterInput, request: Request):
     email = auth.normalize_email(body.email)
@@ -153,34 +186,117 @@ async def auth_register(body: AuthRegisterInput, request: Request):
     display_name = body.name.strip() or email.split("@", 1)[0]
     pw_hash = await run_in_threadpool(auth.hash_password, body.password)
     uid = storage.uid()
+    needs_verify = mailer.verification_enabled()
+    admin_env = {e.strip().lower() for e in os.getenv("ADMIN_EMAIL", "").split(",") if e.strip()}
     try:
         with storage.connect() as db:
             db.execute("begin immediate")
+            has_users = db.execute("select 1 from users limit 1").fetchone()
+            role = "admin" if (email in admin_env or (not admin_env and not has_users)) else "user"
             db.execute(
-                "insert into users(id, email, name, password_hash) values(?,?,?,?)",
-                (uid, email, display_name, pw_hash),
+                "insert into users(id, email, name, password_hash, role, status, token_version, email_verified) values(?,?,?,?,?,'active',1,?)",
+                (uid, email, display_name, pw_hash, role, 0 if needs_verify else 1),
             )
     except sqlite3.IntegrityError:
         raise HTTPException(409, "An account with this email already exists.")
+
+    if needs_verify:
+        code = _issue_otp(email)
+        try:
+            await run_in_threadpool(mailer.send_verification_code, email, code)
+        except Exception as exc:
+            with storage.connect() as db:
+                db.execute("begin immediate")
+                db.execute("delete from email_verifications where email=?", (email,))
+                db.execute("delete from users where id=?", (uid,))
+            raise HTTPException(503, f"Could not send verification email: {exc}") from exc
+        storage.log_event(uid, "register_pending_verify", detail=email)
+        return JSONResponse({"verification_required": True, "email": email}, status_code=202)
+
     await run_in_threadpool(sample.seed, uid)
     await run_in_threadpool(trading_sample.seed, uid)
-    resp = JSONResponse({"user": {"id": uid, "email": email, "name": display_name}}, status_code=201)
-    auth.set_session_cookie(resp, request, uid)
+    storage.log_event(uid, "register", detail=email)
+    resp = JSONResponse({"user": {"id": uid, "email": email, "name": display_name, "role": role}}, status_code=201)
+    auth.set_session_cookie(resp, request, uid, token_version=1)
     return resp
+
+
+@app.post("/api/auth/verify-email")
+async def auth_verify_email(body: VerifyEmailInput, request: Request):
+    email = auth.normalize_email(body.email)
+    code = "".join(ch for ch in body.code if ch.isdigit())
+    if len(code) != 6:
+        raise HTTPException(422, "Enter the 6-digit verification code.")
+    now = int(time.time())
+    with storage.connect() as db:
+        db.execute("begin immediate")
+        user_row = db.execute(
+            "select id, email, name, role, status, token_version, email_verified from users where email=?",
+            (email,),
+        ).fetchone()
+        ver = db.execute("select * from email_verifications where email=?", (email,)).fetchone()
+        if not user_row or not ver or int(ver["expires_at"]) < now or int(ver["attempts"]) >= 5:
+            raise HTTPException(400, "Verification code is invalid or expired. Request a new code.")
+        if not hmac.compare_digest(ver["code_hash"], _otp_hash(email, code)):
+            db.execute("update email_verifications set attempts=attempts+1 where email=?", (email,))
+            raise HTTPException(400, "Incorrect verification code.")
+        db.execute("update users set email_verified=1 where id=?", (user_row["id"],))
+        db.execute("delete from email_verifications where email=?", (email,))
+    if user_row["status"] != "active":
+        raise HTTPException(403, "This account has been suspended. Contact an administrator.")
+    uid = user_row["id"]
+    await run_in_threadpool(sample.seed, uid)
+    await run_in_threadpool(trading_sample.seed, uid)
+    storage.log_event(uid, "email_verified", detail=email)
+    tv = int(user_row["token_version"] or 1)
+    resp = JSONResponse({"user": {"id": uid, "email": user_row["email"], "name": user_row["name"], "role": user_row["role"]}})
+    auth.set_session_cookie(resp, request, uid, token_version=tv)
+    return resp
+
+
+@app.post("/api/auth/resend-code")
+async def auth_resend_code(body: ResendCodeInput):
+    email = auth.normalize_email(body.email)
+    now = int(time.time())
+    with storage.connect() as db:
+        user_row = db.execute("select id, email_verified from users where email=?", (email,)).fetchone()
+        ver = db.execute("select sent_at from email_verifications where email=?", (email,)).fetchone()
+    if not user_row or user_row["email_verified"]:
+        return {"ok": True}
+    if ver and now - int(ver["sent_at"]) < 60:
+        raise HTTPException(429, "Please wait a minute before requesting a new verification code.")
+    code = _issue_otp(email)
+    try:
+        await run_in_threadpool(mailer.send_verification_code, email, code)
+    except Exception as exc:
+        raise HTTPException(503, f"Could not send verification email: {exc}") from exc
+    return {"ok": True}
 
 
 @app.post("/api/auth/login")
 async def auth_login(body: AuthLoginInput, request: Request):
     email = auth.normalize_email(body.email)
     with storage.connect() as db:
-        row = db.execute("select id, email, name, password_hash from users where email=?", (email,)).fetchone()
+        row = db.execute(
+            "select id, email, name, password_hash, role, status, token_version, email_verified from users where email=?",
+            (email,),
+        ).fetchone()
     if not row:
         raise HTTPException(401, "Invalid email or password.")
     ok = await run_in_threadpool(auth.verify_password, body.password, row["password_hash"])
     if not ok:
         raise HTTPException(401, "Invalid email or password.")
-    resp = JSONResponse({"user": {"id": row["id"], "email": row["email"], "name": row["name"]}})
-    auth.set_session_cookie(resp, request, row["id"])
+    if row["status"] != "active":
+        raise HTTPException(403, "This account has been suspended. Contact an administrator.")
+    if mailer.verification_enabled() and not row["email_verified"]:
+        return JSONResponse(
+            {"detail": "Please verify your email address before signing in.", "verification_required": True, "email": email},
+            status_code=403,
+        )
+    tv = int(row["token_version"] or 1)
+    storage.log_event(row["id"], "login")
+    resp = JSONResponse({"user": {"id": row["id"], "email": row["email"], "name": row["name"], "role": row["role"]}})
+    auth.set_session_cookie(resp, request, row["id"], token_version=tv)
     return resp
 
 
@@ -321,6 +437,7 @@ async def upload(sid: str, request: Request, name: str = Query(min_length=1, max
         with storage.connect() as db:
             did, _ = storage.add_data(db, sid, name, raw, columns, rows, stats)
             storage.message(db, sid, "event", f"Imported {name} · {len(rows):,} rows")
+        storage.log_event(user["id"], "upload", session_id=sid, detail=f"{name} ({max(1, len(raw) // 1024)} KB, {len(rows)} rows)")
         return {"id": did}
     return await run_in_threadpool(save)
 
@@ -359,9 +476,16 @@ async def chat(sid: str, body: ChatInput, user: dict = Depends(auth.current_user
     prompt = body.prompt.strip()
     if not prompt:
         raise HTTPException(422, "Enter a message.")
+    try:
+        with storage.connect() as db:
+            check_session(db, sid, user["id"])
+            auth.limiter.check(user["id"], user_daily_limit=user.get("rate_limit_day"))
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            storage.log_event(user["id"], "rate_limited", session_id=sid, status="error", detail=exc.detail)
+        raise
     with storage.connect() as db:
         check_session(db, sid, user["id"])
-        auth.limiter.check(user["id"])
         dataset = require_dataset(db,sid,body.dataset_id,body.dataset_revision) if body.dataset_id else None
         selected = storage.revision(db, sid, body.revision_id) if body.revision_id else None
         if body.revision_id and (not selected or selected["state"] != "ready"):
@@ -394,6 +518,8 @@ async def chat(sid: str, body: ChatInput, user: dict = Depends(auth.current_user
         ref_badges = [{"id": r["session_id"], "name": r["workspace_name"]} for r in refs]
         storage.message(db, sid, "user", prompt, refs=ref_badges if body.reference_session_id else None)
     token = memory.CURRENT_REFS.set(refs)
+    usage_log: list[dict] = []
+    u_token = agent.USAGE_COLLECTOR.set(usage_log)
     try:
         result = await agent.respond(prompt,dataset,selected,recent,refresh_output=body.refresh_output)
         if body.refresh_output:
@@ -405,25 +531,59 @@ async def chat(sid: str, body: ChatInput, user: dict = Depends(auth.current_user
                 raise agent.ProviderError("Import or select a dataset before requesting an edit.",422)
             with storage.connect() as db:
                 db.execute("begin immediate")
-                return editor_api.prepare(db,sid,dataset["id"],dataset["revision"],result.title,result.operations)
+                prepared = editor_api.prepare(db,sid,dataset["id"],dataset["revision"],result.title,result.operations)
+            pt = sum(u.get("prompt_tokens", 0) for u in usage_log)
+            ct = sum(u.get("completion_tokens", 0) for u in usage_log)
+            ms = sum(u.get("latency_ms", 0) for u in usage_log)
+            last_u = usage_log[-1] if usage_log else {}
+            storage.log_event(
+                user["id"], "dataset_edit", session_id=sid,
+                model=last_u.get("model"), key_id=last_u.get("key_id"),
+                prompt_tokens=pt, completion_tokens=ct, latency_ms=ms, detail=result.title,
+            )
+            return prepared
         if isinstance(result, agent.Artifact):
             frames.validate(result)
             if result.intent == "revise" and not selected:
                 raise agent.ProviderError("Select the output you want to revise and try again.", 422)
     except (agent.ProviderError, ValueError) as exc:
         detail = str(exc)
+        pt = sum(u.get("prompt_tokens", 0) for u in usage_log)
+        ct = sum(u.get("completion_tokens", 0) for u in usage_log)
+        ms = sum(u.get("latency_ms", 0) for u in usage_log)
+        last_u = usage_log[-1] if usage_log else {}
+        storage.log_event(
+            user["id"], "llm_error", session_id=sid,
+            model=last_u.get("model"), key_id=last_u.get("key_id"),
+            prompt_tokens=pt, completion_tokens=ct, latency_ms=ms, status="error", detail=detail,
+        )
         with storage.connect() as db:
             storage.message(db, sid, "error", detail)
         raise HTTPException(getattr(exc, "status", 422), detail) from exc
     finally:
+        agent.USAGE_COLLECTOR.reset(u_token)
         memory.CURRENT_REFS.reset(token)
+    pt = sum(u.get("prompt_tokens", 0) for u in usage_log)
+    ct = sum(u.get("completion_tokens", 0) for u in usage_log)
+    ms = sum(u.get("latency_ms", 0) for u in usage_log)
+    last_u = usage_log[-1] if usage_log else {}
     with storage.connect() as db:
         if isinstance(result, agent.Reply):
             storage.message(db, sid, "assistant", result.markdown, refs=ref_badges or None)
+            storage.log_event(
+                user["id"], "chat", session_id=sid,
+                model=last_u.get("model"), key_id=last_u.get("key_id"),
+                prompt_tokens=pt, completion_tokens=ct, latency_ms=ms, db=db,
+            )
             return {"type": "markdown"}
         rid = storage.create_revision(db, sid, dataset["revision"] if dataset else None,
                                       result, selected if result.intent == "revise" else None,
                                       refs=ref_badges or None)
+        storage.log_event(
+            user["id"], "dashboard_built", session_id=sid,
+            model=last_u.get("model"), key_id=last_u.get("key_id"),
+            prompt_tokens=pt, completion_tokens=ct, latency_ms=ms, detail=result.title, db=db,
+        )
         return {"type": "preview", "revision": rid, "repairable":result.execution in ("draw","analysis")}
 
 
@@ -458,20 +618,47 @@ class PreviewFailure(BaseModel):
 
 @app.post("/api/sessions/{sid}/frames/{rid}/repair")
 async def repair_preview(sid: str, rid: str, failure: PreviewFailure, user: dict = Depends(auth.current_user)):
-    with storage.connect() as db:
-        db.execute("begin immediate")
-        check_session(db, sid, user["id"])
-        auth.limiter.check(user["id"])
-        revision = storage.revision(db,sid,rid)
-        if not revision or revision["state"] != "pending" or json.loads(revision["code"]).get("execution") not in ("draw","analysis"):
-            raise HTTPException(409,"This preview is no longer eligible for a repair.")
-        version = db.execute("select profile_json from data_versions where id=?", (revision["bound_version"],)).fetchone()
-        columns = [c["name"] for c in json.loads(version["profile_json"])]
-        db.execute("update revisions set state='failed' where id=?",(rid,))
+    try:
+        with storage.connect() as db:
+            db.execute("begin immediate")
+            check_session(db, sid, user["id"])
+            auth.limiter.check(user["id"], user_daily_limit=user.get("rate_limit_day"))
+            revision = storage.revision(db,sid,rid)
+            if not revision or revision["state"] != "pending" or json.loads(revision["code"]).get("execution") not in ("draw","analysis"):
+                raise HTTPException(409,"This preview is no longer eligible for a repair.")
+            version = db.execute("select profile_json from data_versions where id=?", (revision["bound_version"],)).fetchone()
+            columns = [c["name"] for c in json.loads(version["profile_json"])]
+            db.execute("update revisions set state='failed' where id=?",(rid,))
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            storage.log_event(user["id"], "rate_limited", session_id=sid, status="error", detail=exc.detail)
+        raise
+    usage_log: list[dict] = []
+    u_token = agent.USAGE_COLLECTOR.set(usage_log)
     try:
         output = await agent.repair_artifact(revision, failure.detail, columns)
     except (agent.ProviderError, ValueError) as exc:
+        pt = sum(u.get("prompt_tokens", 0) for u in usage_log)
+        ct = sum(u.get("completion_tokens", 0) for u in usage_log)
+        ms = sum(u.get("latency_ms", 0) for u in usage_log)
+        last_u = usage_log[-1] if usage_log else {}
+        storage.log_event(
+            user["id"], "llm_error", session_id=sid,
+            model=last_u.get("model"), key_id=last_u.get("key_id"),
+            prompt_tokens=pt, completion_tokens=ct, latency_ms=ms, status="error", detail=str(exc),
+        )
         raise HTTPException(getattr(exc,"status",422),str(exc)) from exc
+    finally:
+        agent.USAGE_COLLECTOR.reset(u_token)
+    pt = sum(u.get("prompt_tokens", 0) for u in usage_log)
+    ct = sum(u.get("completion_tokens", 0) for u in usage_log)
+    ms = sum(u.get("latency_ms", 0) for u in usage_log)
+    last_u = usage_log[-1] if usage_log else {}
+    storage.log_event(
+        user["id"], "repair", session_id=sid,
+        model=last_u.get("model"), key_id=last_u.get("key_id"),
+        prompt_tokens=pt, completion_tokens=ct, latency_ms=ms, detail=failure.detail,
+    )
     with storage.connect() as db:
         base = storage.revision(db,sid,revision["base"]) if revision["base"] else None
         rev_refs = json.loads(revision["refs_json"]) if "refs_json" in revision.keys() and revision["refs_json"] else None

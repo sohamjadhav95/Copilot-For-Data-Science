@@ -1,5 +1,6 @@
 """One OpenAI-compatible chat endpoint with a bounded calculation round trip."""
 import asyncio
+from contextvars import ContextVar
 import json
 import math
 import os
@@ -76,7 +77,10 @@ CODE_OUTPUT = TypeAdapter(DashboardCode)
 OUTPUT = TypeAdapter(Annotated[Reply | Artifact | Queries | Plan | Reuse | PageRequest, Field(discriminator="type")])
 
 
-def configuration():
+USAGE_COLLECTOR: ContextVar[list[dict] | None] = ContextVar("usage_collector", default=None)
+
+
+def _single_configuration():
     overrides = storage.get_settings()
     raw_max = os.getenv("LLM_MAX_TOKENS", "").strip()
     raw_key = overrides.get("llm_api_key")
@@ -88,6 +92,38 @@ def configuration():
         "reasoning_effort": os.getenv("LLM_REASONING_EFFORT", "").strip(),
         "max_tokens": int(raw_max) if raw_max.isdigit() else 0,
     }
+
+
+def provider_candidates() -> list[dict]:
+    raw_max = os.getenv("LLM_MAX_TOKENS", "").strip()
+    reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "").strip()
+    max_tokens = int(raw_max) if raw_max.isdigit() else 0
+    out: list[dict] = []
+    for row in storage.list_active_llm_keys():
+        key = auth.decrypt_secret(row.get("api_key_enc", "")).strip()
+        if not key:
+            continue
+        out.append({
+            "key_id": row["id"],
+            "label": row["label"],
+            "base": (row["base_url"] or "").strip().rstrip("/"),
+            "model": (row["model"] or "").strip(),
+            "key": key,
+            "reasoning_effort": reasoning_effort,
+            "max_tokens": max_tokens,
+        })
+    return out or [_single_configuration()]
+
+
+def configuration():
+    return provider_candidates()[0]
+
+
+def _effective_settings():
+    cands = provider_candidates()
+    if len(cands) > 1:
+        return {**cands[0], "candidates": cands}
+    return cands[0]
 
 
 SYSTEM = """You are the data analyst in a local workspace. The current user's request has priority.
@@ -170,7 +206,7 @@ def _strip_json_fence(raw: str) -> str:
     return text.strip()
 
 
-async def complete(messages, settings, adapter=OUTPUT):
+async def _complete_once(messages, settings, adapter=OUTPUT):
     base = settings.get("base", "")
     model = settings.get("model", "")
     payload = {"model": model, "messages": messages, "response_format": {"type": "json_object"}}
@@ -222,12 +258,29 @@ async def complete(messages, settings, adapter=OUTPUT):
             raise ProviderError(f"The AI provider returned HTTP {response.status_code}{suffix}. Check the endpoint and model.")
         body = response.json()
         choice = body["choices"][0]
+        usage = body.get("usage") or {}
+        pt = int(usage.get("prompt_tokens") or 0)
+        ct = int(usage.get("completion_tokens") or 0)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        stage = "plan" if adapter is PLAN_OUTPUT else "code" if adapter is CODE_OUTPUT else "chat"
         if settings.get("trace") is not None:
             settings["trace"].append({
-                "stage": "plan" if adapter is PLAN_OUTPUT else "code" if adapter is CODE_OUTPUT else "chat",
+                "stage": stage,
                 "seconds": round(time.monotonic() - started, 1),
                 "finish": choice.get("finish_reason"),
                 "usage": body.get("usage"),
+            })
+        if settings.get("key_id"):
+            storage.record_key_usage(settings["key_id"], tokens=pt + ct, error=None)
+        collector = USAGE_COLLECTOR.get()
+        if collector is not None:
+            collector.append({
+                "stage": stage,
+                "model": model,
+                "key_id": settings.get("key_id"),
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "latency_ms": latency_ms,
             })
         if choice.get("finish_reason") in ("length", "content_filter"):
             raise ProviderError("The provider returned an incomplete response. Try a smaller request.")
@@ -241,6 +294,22 @@ async def complete(messages, settings, adapter=OUTPUT):
         raise ProviderError("Could not reach the AI provider. Check the configured address and connection.", 503) from exc
     except (KeyError, IndexError, ValueError, TypeError, ValidationError) as exc:
         raise ProviderError("The AI provider returned an invalid response. Try the request again.") from exc
+
+
+async def complete(messages, settings, adapter=OUTPUT):
+    candidates = settings.get("candidates")
+    if not candidates:
+        return await _complete_once(messages, settings, adapter)
+    for idx, cand in enumerate(candidates):
+        attempt_settings = {**cand, "trace": settings.get("trace"), "params": settings.get("params")}
+        try:
+            return await _complete_once(messages, attempt_settings, adapter)
+        except ProviderError as exc:
+            if cand.get("key_id"):
+                storage.record_key_usage(cand["key_id"], tokens=0, error=str(exc))
+            if exc.status in (429, 503, 504) and idx + 1 < len(candidates):
+                continue
+            raise
 
 
 def is_redesign(prompt):
@@ -398,7 +467,7 @@ async def repair_artifact(revision, detail, columns):
             },
             {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
         ]
-        fixed = await complete(messages, configuration(), CODE_OUTPUT)
+        fixed = await complete(messages, _effective_settings(), CODE_OUTPUT)
         result = result.model_copy(update=fixed.model_dump(exclude={"summary"}))
         frames.validate(result)
         return result
@@ -408,7 +477,7 @@ async def repair_artifact(revision, detail, columns):
             {"role": "system", "content": "Repair this legacy report. Return summary, html, css, javascript as JSON. Retain its draw(view,format,label) interface."},
             {"role": "user", "content": json.dumps(context)},
         ],
-        configuration(),
+        _effective_settings(),
         CODE_OUTPUT,
     )
     result = result.model_copy(update=fixed.model_dump(exclude={"summary"}))
@@ -417,7 +486,7 @@ async def repair_artifact(revision, detail, columns):
 
 
 async def respond(prompt, dataset, selected, recent, refresh_output=False, baseline=None):
-    settings = configuration()
+    settings = _effective_settings()
     if not settings["key"]:
         raise ProviderError("AI is not connected. Add LLM_API_KEY to the project's .env file and restart. Your spreadsheet and saved outputs are available.", 503)
     context = context_for(prompt, dataset, selected, recent)

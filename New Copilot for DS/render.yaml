@@ -7,6 +7,8 @@ services:
     envVars:
       - key: AUTH_REQUIRED
         value: "1"
+      - key: ADMIN_EMAIL
+        value: mail.sohamjadhav@gmail.com
       - key: ALLOWED_HOSTS
         value: "*"
       - key: MAX_UPLOAD_MB

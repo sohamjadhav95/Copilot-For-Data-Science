@@ -12,6 +12,7 @@ COPY --chown=user:user example ./example
 
 ENV PYTHONUNBUFFERED=1 \
     AUTH_REQUIRED=1 \
+    ADMIN_EMAIL=mail.sohamjadhav@gmail.com \
     ALLOWED_HOSTS=* \
     MAX_UPLOAD_MB=5 \
     RATE_LIMIT_PER_MIN=6 \

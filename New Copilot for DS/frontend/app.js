@@ -1,4 +1,5 @@
 import {$, el, post, request} from "./api.js";
+import {openAdmin} from "./admin.js";
 import {Sheet} from "./dataset.js";
 import {icon,mountIcons} from "./icons.js";
 import {reviewProposal} from "./review.js";
@@ -547,10 +548,13 @@ $("composer").onsubmit=async event=>{
   }finally{setBusy(false)}
 };
 
-let authMode="login";
+let authMode="login", pendingVerifyEmail="", adminOpen=false;
 function setAuthMode(mode){
   authMode=mode==="register"?"register":"login";
   const reg=authMode==="register";
+  $("auth-form").hidden=false;
+  $("verify-form").hidden=true;
+  $("auth-tab-login").parentElement.hidden=false;
   $("auth-tab-login").classList.toggle("active",!reg);
   $("auth-tab-register").classList.toggle("active",reg);
   $("auth-tab-login").setAttribute("aria-selected",String(!reg));
@@ -560,8 +564,29 @@ function setAuthMode(mode){
   $("auth-submit").textContent=reg?"Create account":"Sign in";
   $("auth-error").hidden=true;
 }
+function showVerifyStep(email){
+  pendingVerifyEmail=email;
+  $("auth-form").hidden=true;
+  $("auth-tab-login").parentElement.hidden=true;
+  $("verify-form").hidden=false;
+  $("verify-hint").textContent=`We sent a 6-digit verification code to ${email}. Enter it below (expires in 10 minutes).`;
+  $("verify-code").value="";
+  $("verify-error").hidden=true;
+  $("verify-code").focus();
+}
 $("auth-tab-login").onclick=()=>setAuthMode("login");
 $("auth-tab-register").onclick=()=>setAuthMode("register");
+$("verify-back").onclick=()=>setAuthMode("login");
+
+function toggleAdminView(forceOpen){
+  adminOpen=forceOpen!==undefined?Boolean(forceOpen):!adminOpen;
+  const studio=document.querySelector(".studio");
+  if(studio)studio.hidden=adminOpen;
+  $("admin-view").hidden=!adminOpen;
+  $("admin-toggle").textContent=adminOpen?"Back to Studio":"Admin";
+  if(adminOpen)openAdmin($("admin-view"),{onConfigChanged:syncStatus});
+}
+$("admin-toggle").onclick=()=>toggleAdminView();
 
 function showAccount(auth){
   authInfo=auth||{auth_required:true,user:null,is_admin:false};
@@ -569,6 +594,8 @@ function showAccount(auth){
   $("account-email").textContent=active?(auth.user.name||auth.user.email):"";
   $("account-email").hidden=!active;
   $("sign-out").hidden=!active;
+  $("admin-toggle").hidden=!(active && auth.is_admin);
+  if(!(active && auth.is_admin) && adminOpen)toggleAdminView(false);
 }
 
 $("auth-form").onsubmit=async event=>{
@@ -579,16 +606,53 @@ $("auth-form").onsubmit=async event=>{
   try{
     const path=authMode==="register"?"/auth/register":"/auth/login";
     const body=authMode==="register"?{email,password,name}:{email,password};
-    await post(path,body);
+    const res=await post(path,body);
+    if(res.verification_required){
+      showVerifyStep(res.email || email);
+      return;
+    }
     $("auth-password").value="";
     $("auth-gate").hidden=true;
     const me=await request("/auth/me");
     showAccount(me);
     await loadWorkspace();
   }catch(error){
+    if(error.data?.verification_required){
+      showVerifyStep(error.data.email || email);
+      return;
+    }
     $("auth-error").textContent=error.message;
     $("auth-error").hidden=false;
   }finally{$("auth-submit").disabled=false}
+};
+
+$("verify-form").onsubmit=async event=>{
+  event.preventDefault();
+  $("verify-error").hidden=true;
+  $("verify-submit").disabled=true;
+  try{
+    await post("/auth/verify-email",{email:pendingVerifyEmail,code:$("verify-code").value.trim()});
+    $("auth-password").value="";
+    $("auth-gate").hidden=true;
+    const me=await request("/auth/me");
+    showAccount(me);
+    await loadWorkspace();
+  }catch(error){
+    $("verify-error").textContent=error.message;
+    $("verify-error").hidden=false;
+  }finally{$("verify-submit").disabled=false}
+};
+
+$("verify-resend").onclick=async()=>{
+  $("verify-error").hidden=true;
+  $("verify-resend").disabled=true;
+  try{
+    await post("/auth/resend-code",{email:pendingVerifyEmail});
+    $("verify-hint").textContent=`Sent a fresh verification code to ${pendingVerifyEmail}.`;
+  }catch(error){
+    $("verify-error").textContent=error.message;
+    $("verify-error").hidden=false;
+  }finally{$("verify-resend").disabled=false}
 };
 
 $("sign-out").onclick=async()=>{
@@ -596,6 +660,7 @@ $("sign-out").onclick=async()=>{
   for(const key of Object.keys(localStorage)){
     if(key==="ds-workspace" || key.startsWith("ds-output-") || key.startsWith("ds-dataset-"))localStorage.removeItem(key);
   }
+  toggleAdminView(false);
   showAccount(null);
   $("auth-gate").hidden=false;
   setAuthMode("login");

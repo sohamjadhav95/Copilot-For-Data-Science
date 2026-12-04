@@ -42,8 +42,10 @@ Optional overrides:
 - `RATE_LIMIT_PER_DAY`: `60`
 - `MAX_UPLOAD_MB`: `5`
 
-4. Click **Deploy Web Service**. Once live, open `https://<your-service>.onrender.com` and create your first account!
-5. **Switch AI provider/model anytime (no Render restart needed):** Sign in as Admin -> click the **Workspaces** icon -> click **AI configured** -> update Base URL, Model, or API Key directly in Turso DB (`app_settings` table, encrypted at rest with `SESSION_SECRET`).
+4. Click **Deploy Web Service**. Once live, open `https://<your-service>.onrender.com` and create your admin account (`mail.sohamjadhav@gmail.com` is configured as `ADMIN_EMAIL`).
+5. **Admin Workstation (Users, Usage, Multi-Key Rotation, Quotas, & Email OTP):**
+   - Sign in as Admin -> click **Admin** in the top bar.
+   - Monitor user activity, token usage, storage, suspend/activate accounts, set custom per-user quotas, rotate provider keys with automatic `429` failover, and optionally enable **Email Verification (OTP)** using a **Gmail App Password** (`smtp.gmail.com:587`) or a free **Resend** API key right from **Providers & Keys -> Email Verification**.
 
 ---
 
