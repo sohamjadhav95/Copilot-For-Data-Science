@@ -142,6 +142,11 @@ class MultiUserTests(unittest.TestCase):
         health = c.get("/health")
         self.assertEqual(health.status_code, 200)
         self.assertEqual(health.json(), {"status": "ok", "storage": "sqlite"})
+        head = c.head("/health")
+        self.assertEqual(head.status_code, 200)
+        self.assertEqual(head.content, b"")
+        with patch.object(storage, "connect", side_effect=RuntimeError("storage unavailable")):
+            self.assertEqual(c.head("/health").status_code, 503)
 
         self.assertEqual(c.get("/api/sessions").status_code, 401)
         me = c.get("/api/auth/me").json()

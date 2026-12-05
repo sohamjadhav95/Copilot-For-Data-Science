@@ -151,7 +151,7 @@ def require_dataset(db, sid, did, vid=None):
     return record
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     try:
         with storage.connect() as db:
